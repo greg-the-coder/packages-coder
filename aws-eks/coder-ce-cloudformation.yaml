@@ -747,7 +747,9 @@ Resources:
     Properties:
       DBClusterIdentifier: !Sub '${EKSClusterName}-aurora'
       Engine: aurora-postgresql
-      EngineVersion: '16.11'
+      # Latest Aurora PostgreSQL release on the newest major Coder tests against
+      # (PostgreSQL 17 in Coder's CI; 13 is the minimum).
+      EngineVersion: '17.11'
       MasterUsername: !Ref DatabaseMasterUsername
       # RDS generates the master password and stores it in Secrets Manager.
       # It is only used once, to create the passwordless coder_iam role.

@@ -39,7 +39,7 @@ RELEASE="coder"
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
-BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6"
+BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
 WORKDIR="$(mktemp -d)"
 PORT_FORWARD_PID=""
 
