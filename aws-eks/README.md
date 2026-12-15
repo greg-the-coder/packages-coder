@@ -12,7 +12,7 @@ Customer documentation: [Install Coder on AWS](https://coder.com/docs/install/se
 | `coder-ce-deploy.sh` | Deploy and teardown logic run by the stack's CodeBuild job | `community-edition/coder-ce-deploy.sh` |
 | `coder-ce-helm-values.yaml` | Helm values for Coder | `community-edition/coder-ce-helm-values.yaml` |
 | `coder-ce-storageclass.yaml` | Default gp3 EBS StorageClass (EKS Auto Mode) | `community-edition/coder-ce-storageclass.yaml` |
-| `codebuild-image/` | Pinned, checksum-verified image the CodeBuild job runs in ([README](./codebuild-image/README.md)) | No, published to ECR Public |
+| `codebuild-image/` | Verified image the CodeBuild job runs in, with the AWS CLI, kubectl, eksctl, Helm, and the matching Coder CLI and Terraform. Also usable for custom Coder deployment automation ([README](./codebuild-image/README.md)) | No, published to ECR Public |
 | `seller/marketplace-notifications.yaml` | One-time stack in the seller account: emails on Marketplace change set success, failure or cancellation | No |
 
 All S3 objects live in `s3://codermktplc-assets/`.

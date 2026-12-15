@@ -1,6 +1,7 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# Build aws-eks/codebuild-image and push it to ECR Public as
+# Build aws-eks/codebuild-image for a Coder version (it bundles that version's
+# Coder CLI and Terraform) and push it to ECR Public as
 # <CE_IMAGE_REPOSITORY>:<VERSION>, the deployment image that
 # coder-ce-cloudformation.yaml runs for that Coder version.
 #
@@ -44,7 +45,7 @@ if public_image_exists "$IMAGE"; then
 fi
 
 echo ">>> Building ${IMAGE}"
-docker build --pull -t "$IMAGE" "$CONTEXT"
+docker build --pull --build-arg CODER_VERSION="$TAG" -t "$IMAGE" "$CONTEXT"
 
 if [ -n "$DRY_RUN" ]; then
   echo "[dry-run] not pushing ${IMAGE}"

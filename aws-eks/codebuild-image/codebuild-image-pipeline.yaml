@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  CodeBuild pipeline that builds the Coder Community Edition deployment image
-  (aws-eks/codebuild-image/Dockerfile) and pushes it to a public ECR
-  repository. The image pins and checksum-verifies the AWS CLI, kubectl,
-  eksctl, and Helm used by aws-eks/coder-ce-deploy.sh.
+  CodeBuild pipeline that builds the Coder deployment image
+  (aws-eks/codebuild-image/Dockerfile) for one Coder version and pushes it to
+  a public ECR repository. The image verifies and bundles the AWS CLI,
+  kubectl, eksctl, Helm, the Coder CLI, and the Terraform version that Coder
+  release uses.
 
 Parameters:
   ECRPublicRepositoryName:
@@ -100,7 +101,7 @@ Resources:
                       ecr.create_repository(
                           repositoryName=repo_name,
                           catalogData={
-                              "description": "Pre-built image for Coder EKS deployment CodeBuild jobs",
+                              "description": "Coder deployment automation image: AWS CLI, kubectl, eksctl, Helm, Coder CLI and Terraform. Tagged by Coder version.",
                               "operatingSystems": ["Linux"],
                               "architectures": ["x86-64"],
                           },

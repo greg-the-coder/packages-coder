@@ -1,6 +1,12 @@
-# Coder Community Edition deployment image
+# Coder deployment image (`coder-codebuild`)
 
-Container image for the CodeBuild job in [`coder-ce-cloudformation.yaml`](../coder-ce-cloudformation.yaml), which runs [`coder-ce-deploy.sh`](../coder-ce-deploy.sh) to deploy and tear down Coder on EKS.
+Container image for the CodeBuild job in [`coder-ce-cloudformation.yaml`](../coder-ce-cloudformation.yaml), which runs [`coder-ce-deploy.sh`](../coder-ce-deploy.sh) to deploy and tear down Coder on EKS. It is also a general-purpose image for customers and partners who write their own Coder deployment automation, for example in CodeBuild, CodePipeline or another CI system.
+
+Each tag is built for one Coder version and contains that version's Coder CLI and the Terraform version it uses:
+
+```text
+public.ecr.aws/v1u7c9b4/coder-codebuild:2.39.6
+```
 
 The template runs `<DeployImageRepository>:<CoderVersion>`, by default `public.ecr.aws/v1u7c9b4/coder-codebuild:<CoderVersion>`. Each Coder version has its own tag. Tags are immutable, and nothing here writes `latest`, which other projects consume.
 
@@ -16,9 +22,32 @@ Base: `public.ecr.aws/amazonlinux/amazonlinux:2023`, pinned by digest.
 | kubectl | 1.37.4 | SHA-256 |
 | eksctl | 0.234.0 | SHA-256 |
 | Helm | 3.22.2 | SHA-256 |
+| Coder CLI | The image tag, for example 2.39.6 | Release checksum file signed with the current Coder release key, fingerprint `0F68 5EFE 0AE5 A818 2A47 3DD8 6E3A 8E56 1370 7520` ([`coder-release-key.asc`](./coder-release-key.asc), from [`coder/coder` `release.key`](https://github.com/coder/coder/blob/main/release.key); see [Verify Coder releases](https://coder.com/docs/admin/security/verify-releases)) |
+| Terraform | The `TerraformVersion` that Coder version installs for its provisioners (`provisioner/terraform/install.go`; 1.17.2 for Coder 2.39.6) | HashiCorp's `SHA256SUMS`, signed with key fingerprint `C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F` ([`hashicorp-public-key.asc`](./hashicorp-public-key.asc), from <https://www.hashicorp.com/.well-known/pgp-key.txt>) |
 | git, curl, jq, tar, gzip, unzip | Amazon Linux 2023 packages | dnf |
 
-Versions and checksums are build args at the top of the [`Dockerfile`](./Dockerfile). When you bump a tool, update its checksum from the upstream release. The change ships in the image for the next Coder version; existing tags are not rebuilt.
+Versions and checksums are build args at the top of the [`Dockerfile`](./Dockerfile). The Coder CLI and Terraform versions follow the required `CODER_VERSION` build arg. A signature counts only if gpg reports `VALIDSIG` for the expected primary key fingerprint, so a signature from the Coder key revoked on 2026-12-14 fails the build. Coder releases without a `checksums.txt.v2.asc` file can't be built.
+
+When you bump a tool, update its checksum from the upstream release. The change ships in the image for the next Coder version; existing tags are not rebuilt.
+
+## Using the image in your own automation
+
+Pick the tag that matches the Coder version you deploy, so `coder` and `terraform` match the server. In CodeBuild, set the project's environment image to the tag:
+
+```yaml
+Environment:
+  Type: LINUX_CONTAINER
+  ComputeType: BUILD_GENERAL1_SMALL
+  Image: public.ecr.aws/v1u7c9b4/coder-codebuild:2.39.6
+```
+
+Anywhere else, run it as a regular container:
+
+```bash
+docker run --rm public.ecr.aws/v1u7c9b4/coder-codebuild:2.39.6 bash -c 'coder version && terraform version'
+```
+
+The image is `linux/amd64` only.
 
 ## Publishing a version
 
