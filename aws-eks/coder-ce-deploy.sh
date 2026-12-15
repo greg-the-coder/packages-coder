@@ -18,10 +18,11 @@
 # Environment (set by the CodeBuild project):
 #   EKS_CLUSTER_NAME, KUBERNETES_VERSION, CODER_VERSION, STACK_NAME,
 #   AWS_PARTITION, VPC_ID, {PUBLIC,PRIVATE}_SUBNET_{1,2}[_AZ], KMS_KEY_ARN,
-#   CODER_SERVER_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN, DB_HOST, DB_PORT,
-#   DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*, CODER_ADMIN_EMAIL,
-#   CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*, CLOUDFRONT_DISTRIBUTION_ID,
-#   CLOUDFRONT_DOMAIN, ASSETS_BASE_URL, PRESERVED_SECURITY_GROUP_IDS
+#   CODER_SERVER_ROLE_ARN, CODER_WORKSPACE_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN,
+#   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
+#   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
+#   CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN, ASSETS_BASE_URL,
+#   PRESERVED_SECURITY_GROUP_IDS
 #   (* injected from Secrets Manager)
 # Set by the trigger function per request:
 #   deploy:   WAIT_HANDLE_URL
@@ -34,7 +35,12 @@ ACTION="${1:-${CODER_CE_ACTION:-}}"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 CLUSTER="${EKS_CLUSTER_NAME:-}"
 PARTITION="${AWS_PARTITION:-aws}"
+# The Coder control plane (coderd, service account "coder") runs in
+# NAMESPACE. Workspaces run in WORKSPACE_NAMESPACE as WORKSPACE_SERVICE_ACCOUNT;
+# the Helm chart grants coderd permission to manage them there only.
 NAMESPACE="coder"
+WORKSPACE_NAMESPACE="coder-ws"
+WORKSPACE_SERVICE_ACCOUNT="coder-ws"
 RELEASE="coder"
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
@@ -212,26 +218,49 @@ grant_cluster_admin() {
     --access-scope type=cluster > /dev/null
 }
 
-prepare_namespace() {
+prepare_namespaces() {
+  local ns
   download_asset coder-ce-storageclass.yaml
   kubectl apply -f "${WORKDIR}/coder-ce-storageclass.yaml"
-  kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+  for ns in "$NAMESPACE" "$WORKSPACE_NAMESPACE"; do
+    kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+  done
+
+  # Workspace pods don't talk to the Kubernetes API, so they get no token.
+  # EKS Pod Identity credentials are injected separately.
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${WORKSPACE_SERVICE_ACCOUNT}
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+    app.kubernetes.io/component: workspace
+automountServiceAccountToken: false
+EOF
 }
 
-associate_server_role() {
-  local association_id
+# associate_pod_identity <namespace> <service account> <role ARN>
+associate_pod_identity() {
+  local namespace="$1" service_account="$2" role_arn="$3" association_id
   association_id="$(aws eks list-pod-identity-associations --cluster-name "$CLUSTER" --region "$REGION" \
-    --namespace "$NAMESPACE" --service-account "$RELEASE" \
+    --namespace "$namespace" --service-account "$service_account" \
     --query 'associations[0].associationId' --output text)"
   if [ -z "$association_id" ] || [ "$association_id" = "None" ]; then
-    log "Associating ${CODER_SERVER_ROLE_ARN} with ${NAMESPACE}/${RELEASE} (EKS Pod Identity)"
+    log "Associating ${role_arn} with ${namespace}/${service_account} (EKS Pod Identity)"
     aws eks create-pod-identity-association --cluster-name "$CLUSTER" --region "$REGION" \
-      --namespace "$NAMESPACE" --service-account "$RELEASE" \
-      --role-arn "$CODER_SERVER_ROLE_ARN" > /dev/null
+      --namespace "$namespace" --service-account "$service_account" \
+      --role-arn "$role_arn" > /dev/null
   else
     aws eks update-pod-identity-association --cluster-name "$CLUSTER" --region "$REGION" \
-      --association-id "$association_id" --role-arn "$CODER_SERVER_ROLE_ARN" > /dev/null
+      --association-id "$association_id" --role-arn "$role_arn" > /dev/null
   fi
+}
+
+associate_pod_roles() {
+  associate_pod_identity "$NAMESPACE" "$RELEASE" "$CODER_SERVER_ROLE_ARN"
+  associate_pod_identity "$WORKSPACE_NAMESPACE" "$WORKSPACE_SERVICE_ACCOUNT" "$CODER_WORKSPACE_ROLE_ARN"
 }
 
 # Create the passwordless coder_iam database role for coderd. CodeBuild runs
@@ -326,6 +355,7 @@ install_coder() {
     -e "s|CODER_CE_ACCESS_URL|https://${CLOUDFRONT_DOMAIN}|g" \
     -e "s|CODER_CE_AWS_REGION|${REGION}|g" \
     -e "s|CODER_CE_CLUSTER_NAME|${CLUSTER}|g" \
+    -e "s|CODER_CE_WORKSPACE_NAMESPACE|${WORKSPACE_NAMESPACE}|g" \
     "$values"
 
   log "Installing Coder ${CODER_VERSION} with Helm"
@@ -457,15 +487,15 @@ deploy() {
   require_env REGION CLUSTER KUBERNETES_VERSION CODER_VERSION STACK_NAME VPC_ID \
     PUBLIC_SUBNET_1 PUBLIC_SUBNET_1_AZ PUBLIC_SUBNET_2 PUBLIC_SUBNET_2_AZ \
     PRIVATE_SUBNET_1 PRIVATE_SUBNET_1_AZ PRIVATE_SUBNET_2 PRIVATE_SUBNET_2_AZ \
-    KMS_KEY_ARN CODER_SERVER_ROLE_ARN DB_HOST DB_PORT DB_NAME \
+    KMS_KEY_ARN CODER_SERVER_ROLE_ARN CODER_WORKSPACE_ROLE_ARN DB_HOST DB_PORT DB_NAME \
     DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
     CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN ASSETS_BASE_URL
 
   create_cluster
   update_kubeconfig
   grant_cluster_admin
-  prepare_namespace
-  associate_server_role
+  prepare_namespaces
+  associate_pod_roles
   bootstrap_database
   install_coder
   create_first_admin
@@ -497,8 +527,9 @@ remove_kubernetes_resources() {
       kubectl -n "$ns" delete service "$name" --wait=false || true
     done
 
-  log "Deleting the ${NAMESPACE} namespace (workspaces and their volumes)"
-  kubectl delete namespace "$NAMESPACE" --ignore-not-found --timeout=15m || warn "namespace deletion timed out"
+  log "Deleting the ${WORKSPACE_NAMESPACE} and ${NAMESPACE} namespaces (workspaces and their volumes)"
+  kubectl delete namespace "$WORKSPACE_NAMESPACE" "$NAMESPACE" --ignore-not-found --timeout=15m ||
+    warn "namespace deletion timed out"
   kubectl delete pvc --all --all-namespaces --wait=false || true
 
   for ((i = 1; i <= 30; i++)); do

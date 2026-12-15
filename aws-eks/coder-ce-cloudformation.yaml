@@ -399,12 +399,14 @@ Resources:
                       - autoscaling.amazonaws.com
                       - elasticloadbalancing.amazonaws.com
                       - spot.amazonaws.com
-              - Sid: PassCoderServerRole
+              - Sid: PassCoderPodRoles
                 Effect: Allow
                 Action:
                   - iam:GetRole
                   - iam:PassRole
-                Resource: !GetAtt CoderServerRole.Arn
+                Resource:
+                  - !GetAtt CoderServerRole.Arn
+                  - !GetAtt CoderWorkspaceRole.Arn
               - Sid: EksctlSsmRead
                 Effect: Allow
                 Action:
@@ -483,6 +485,34 @@ Resources:
                 Effect: Allow
                 Action: rds-db:connect
                 Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${CoderAuroraCluster.DBClusterResourceId}/coder_iam'
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  # Assumed by workspace pods that run as the coder-ws service account in the
+  # coder-ws namespace, through EKS Pod Identity. It has no permissions:
+  # attach policies to it to give workspaces access to AWS services.
+  CoderWorkspaceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) workspaces'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:RequestTag/eks-cluster-name: !Ref EKSClusterName
+                aws:RequestTag/kubernetes-namespace: coder-ws
+                aws:RequestTag/kubernetes-service-account: coder-ws
       Tags:
         - Key: coder:edition
           Value: community
@@ -831,6 +861,8 @@ Resources:
             Value: !GetAtt CoderKmsKey.Arn
           - Name: CODER_SERVER_ROLE_ARN
             Value: !GetAtt CoderServerRole.Arn
+          - Name: CODER_WORKSPACE_ROLE_ARN
+            Value: !GetAtt CoderWorkspaceRole.Arn
           - Name: VPC_ID
             Value: !Ref CoderVPC
           - Name: PUBLIC_SUBNET_1
@@ -1069,6 +1101,22 @@ Outputs:
   EKSClusterName:
     Description: EKS cluster name
     Value: !Ref EKSClusterName
+
+  CoderNamespace:
+    Description: Kubernetes namespace of the Coder control plane (coderd)
+    Value: coder
+
+  WorkspaceNamespace:
+    Description: Kubernetes namespace for workspaces. Set it as the namespace in Kubernetes workspace templates.
+    Value: coder-ws
+
+  WorkspaceServiceAccount:
+    Description: Kubernetes service account for workspace pods (EKS Pod Identity to CoderWorkspaceRoleArn)
+    Value: coder-ws
+
+  CoderWorkspaceRoleArn:
+    Description: IAM role for workspace pods, with no permissions. Attach policies to give workspaces AWS access.
+    Value: !GetAtt CoderWorkspaceRole.Arn
 
   CloudFrontDistributionId:
     Description: CloudFront distribution ID
