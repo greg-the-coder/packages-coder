@@ -6,6 +6,7 @@
 #   CODER_CE_WILDCARD_ACCESS_URL  *.<CloudFront domain>
 #   CODER_CE_AWS_REGION           stack Region (used to sign RDS IAM auth tokens)
 #   CODER_CE_CLUSTER_NAME         EKS cluster name (load balancer tags)
+#   CODER_CE_WORKSPACE_NAMESPACE  namespace for workspaces (coder-ws)
 
 coder:
   env:
@@ -73,7 +74,14 @@ coder:
       service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=CODER_CE_CLUSTER_NAME-coder-nlb,coder:edition=community"
 
   serviceAccount:
-    # Lets Coder manage workspace pods and PVCs in its namespace, for the
-    # Kubernetes starter template.
-    workspacePerms: true
-    enableDeployments: true
+    # The control plane namespace runs coderd only: no workspace permissions
+    # here. coderd manages workspace pods, PVCs and deployments in the
+    # workspace namespace instead, through a Role and RoleBinding the chart
+    # creates there (no ClusterRole). Workspace pods in that namespace use the
+    # coder-ws service account that coder-ce-deploy.sh creates.
+    workspacePerms: false
+    enableDeployments: false
+    workspaceNamespaces:
+      - name: CODER_CE_WORKSPACE_NAMESPACE
+        workspacePerms: true
+        enableDeployments: true

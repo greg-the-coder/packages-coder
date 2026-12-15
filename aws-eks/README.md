@@ -23,29 +23,40 @@ Marketplace versions published before these files existed launch `community-edit
 
 ## What the stack does
 
-1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, two IAM roles, and the CodeBuild job.
+1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, three IAM roles, and the CodeBuild job.
 2. **`coder-ce-deploy.sh deploy`** (CodeBuild) runs these steps:
    1. Creates the EKS Auto Mode cluster with eksctl.
-   2. Creates the passwordless `coder_iam` database role from an in-cluster Job.
-   3. Installs Coder with Helm.
-   4. Restricts the NLB to CloudFront's origin-facing IP ranges.
-   5. Creates the first admin over a port-forward, before the deployment is reachable.
-   6. Points CloudFront at the NLB.
-   7. Checks `/api/v2/buildinfo` through CloudFront.
-   8. Signals the stack. Any failure signals the stack immediately.
+   2. Creates the `coder` and `coder-ws` namespaces and the `coder-ws` service account, and links both pod roles with EKS Pod Identity.
+   3. Creates the passwordless `coder_iam` database role from an in-cluster Job.
+   4. Installs Coder with Helm.
+   5. Restricts the NLB to CloudFront's origin-facing IP ranges.
+   6. Creates the first admin over a port-forward, before the deployment is reachable.
+   7. Points CloudFront at the NLB.
+   8. Checks `/api/v2/buildinfo` through CloudFront.
+   9. Signals the stack. Any failure signals the stack immediately.
 3. **Stack deletion** runs `coder-ce-deploy.sh teardown` before the network is deleted:
-   1. Uninstalls Coder and deletes the load balancer and volumes.
+   1. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes.
    2. Deletes the EKS cluster and leftover security groups.
    3. Answers CloudFormation's Delete request.
 
    Aurora is kept as a final snapshot. The CloudFront log bucket is retained, and its logs expire after 90 days.
 
+### Kubernetes namespaces
+
+| Namespace | Runs | Service account | Kubernetes permissions | AWS identity (EKS Pod Identity) |
+| --- | --- | --- | --- | --- |
+| `coder` | Coder control plane (coderd) | `coder` | No Role in this namespace, so coderd can't create workspaces here | `CoderServerRole` |
+| `coder-ws` | Workspaces | `coder-ws` (no API token mounted) | None. coderd manages pods, PVCs and deployments here through a Role and RoleBinding from the chart's `coder.serviceAccount.workspaceNamespaces` (no ClusterRole) | `CoderWorkspaceRole` |
+
+In Kubernetes workspace templates, set the namespace to `coder-ws` (the `WorkspaceNamespace` output) and the pod's `service_account_name` to `coder-ws` (`WorkspaceServiceAccount`). Workspaces in `coder` fail, because coderd can't create pods there.
+
 ### IAM
 
 | Role | Used by | Permissions |
 | --- | --- | --- |
-| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution and `/coder-ce/<cluster>/*` SSM parameters |
+| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, `/coder-ce/<cluster>/*` SSM parameters, and passing the two pod roles |
 | `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster |
+| `CoderWorkspaceRole` | Workspace pods (EKS Pod Identity, `coder-ws/coder-ws` service account only) | None. Attach policies to the `CoderWorkspaceRoleArn` output to give workspaces AWS access |
 | `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project |
 
 ### Operating a stack
