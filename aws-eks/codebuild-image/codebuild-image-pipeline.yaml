@@ -1,23 +1,22 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  CodeBuild pipeline to build and push the Coder deployment container image
-  to a public ECR repository. The resulting image pre-bakes kubectl, eksctl,
-  helm, terraform, coder CLI, and AWS CLI so the main deployment build has
-  zero download dependencies in its pre_build phase.
+  CodeBuild pipeline that builds the Coder Community Edition deployment image
+  (aws-eks/codebuild-image/Dockerfile) and pushes it to a public ECR
+  repository. The image pins and checksum-verifies the AWS CLI, kubectl,
+  eksctl, and Helm used by aws-eks/coder-ce-deploy.sh.
 
 Parameters:
   ECRPublicRepositoryName:
     Type: String
-    Default: coder-codebuild
+    Default: coder-ce-codebuild
     Description: Name of the public ECR repository
 
-  HelmVersion:
+  ImageVersion:
     Type: String
-    Default: "3.16.4"
-
-  CoderVersion:
-    Type: String
-    Default: "2.30.2"
+    Default: "1.0.0"
+    Description: >-
+      Immutable image tag to build. Must match the DeployImageUri default in
+      aws-eks/coder-ce-cloudformation.yaml. Bump it for every rebuild.
 
   SourceBucket:
     Type: String
@@ -158,7 +157,6 @@ Resources:
   ImageBuildRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: coder-image-build-role
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -192,6 +190,7 @@ Resources:
                   - ecr-public:UploadLayerPart
                   - ecr-public:CompleteLayerUpload
                   - ecr-public:PutImage
+                  - ecr-public:DescribeImages
                 Resource: !GetAtt PublicECRRepository.RepositoryArn
               - Sid: S3Source
                 Effect: Allow
@@ -206,8 +205,8 @@ Resources:
   ImageBuildProject:
     Type: AWS::CodeBuild::Project
     Properties:
-      Name: coder-codebuild-image-builder
-      Description: Builds the pre-baked container image for Coder deployment builds
+      Name: coder-ce-codebuild-image-builder
+      Description: Builds the Coder Community Edition deployment image
       ServiceRole: !GetAtt ImageBuildRole.Arn
       Artifacts:
         Type: NO_ARTIFACTS
@@ -221,10 +220,8 @@ Resources:
             Value: !GetAtt PublicECRRepository.Alias
           - Name: IMAGE_REPO_NAME
             Value: !Ref ECRPublicRepositoryName
-          - Name: HELM_VERSION
-            Value: !Ref HelmVersion
-          - Name: CODER_VERSION
-            Value: !Ref CoderVersion
+          - Name: IMAGE_VERSION
+            Value: !Ref ImageVersion
       Source:
         Type: S3
         Location: !Sub "${SourceBucket}/${SourceObjectKey}"
@@ -233,7 +230,7 @@ Resources:
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
-          GroupName: /aws/codebuild/coder-image-builder
+          GroupName: /aws/codebuild/coder-ce-codebuild-image-builder
           StreamName: build-log
 
 Outputs:

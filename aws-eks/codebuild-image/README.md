@@ -1,71 +1,50 @@
-# Coder CodeBuild Container Image
+# Coder Community Edition deployment image
 
-Pre-baked container image for the Coder EKS deployment CodeBuild job.
+Container image for the CodeBuild job in [`coder-ce-cloudformation.yaml`](../coder-ce-cloudformation.yaml), which runs [`coder-ce-deploy.sh`](../coder-ce-deploy.sh) to deploy and tear down Coder on EKS.
 
-## What's included
+The template pins it with the `DeployImageUri` parameter, default `public.ecr.aws/coder/coder-ce-codebuild:1.0.0`. **Publish that tag before syncing a template that references it.** `sync_ce_assets.sh` refuses to upload the template while the image is missing.
 
-Base image: `aws/codebuild/amazonlinux2-x86_64-standard:5.0` (same as the original BuildProject)
+## Contents
 
-| Tool       | Install method (mirrors pre_build)                |
-|------------|---------------------------------------------------|
-| AWS CLI    | `pip3 install --upgrade --user awscli`            |
-| kubectl    | kubernetes-release/stable.txt (latest)            |
-| eksctl     | weaveworks/eksctl latest tarball                  |
-| Helm       | helm v3.16.4 tarball (configurable via build arg) |
-| Coder CLI  | coder.com/install.sh --method standalone          |
-| Terraform  | hashicorp/terraform latest zip from GitHub API    |
+Base: `public.ecr.aws/amazonlinux/amazonlinux:2023`, pinned by digest.
 
-Python 3.12, git, curl, unzip, jq are already in the base image.
+| Tool | Version | Verification |
+| --- | --- | --- |
+| AWS CLI v2 | 2.44.0 | PGP signature, key fingerprint `FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C` ([`awscli-public-key.asc`](./awscli-public-key.asc), from the [AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), valid until 2027-07-01) |
+| kubectl | 1.37.4 | SHA-256 |
+| eksctl | 0.234.0 | SHA-256 |
+| Helm | 3.22.2 | SHA-256 |
+| git, curl, jq, tar, gzip, unzip | Amazon Linux 2023 packages | dnf |
 
-## Build args
+Versions and checksums are build args at the top of the [`Dockerfile`](./Dockerfile). When you bump a tool, update its checksum from the upstream release and publish a new `ImageVersion`.
 
-Override at build time to pin versions:
+## Publishing a version
 
-```
-docker build \
-  --build-arg HELM_VERSION=3.16.4 \
-  --build-arg CODER_VERSION=2.30.2 \
-  -t coder-codebuild:latest .
-```
+Run this in the AWS account that owns the `coder` ECR Public registry alias.
 
-## Deploying the pipeline
+1. Zip this directory and upload it to S3:
 
-1. Zip the `codebuild-image/` directory and upload to S3:
    ```bash
    cd aws-eks
    zip -r codebuild-image-source.zip codebuild-image/
    aws s3 cp codebuild-image-source.zip s3://YOUR_BUCKET/codebuild-image-source.zip
    ```
 
-2. Deploy the CloudFormation stack (the ECR Public alias is auto-discovered — no need to know it upfront):
+2. Deploy or update the pipeline stack. The ECR Public repository and alias are discovered automatically:
+
    ```bash
    aws cloudformation deploy \
+     --region us-east-1 \
      --template-file codebuild-image/codebuild-image-pipeline.yaml \
-     --stack-name coder-codebuild-image \
-     --parameter-overrides \
-       SourceBucket=YOUR_BUCKET \
-     --capabilities CAPABILITY_NAMED_IAM
+     --stack-name coder-ce-codebuild-image \
+     --parameter-overrides SourceBucket=YOUR_BUCKET ImageVersion=1.0.0 \
+     --capabilities CAPABILITY_IAM
    ```
 
-3. Grab the image URI from the stack outputs:
+3. Build and push the image:
+
    ```bash
-   aws cloudformation describe-stacks \
-     --stack-name coder-codebuild-image \
-     --query 'Stacks[0].Outputs'
+   aws codebuild start-build --region us-east-1 --project-name coder-ce-codebuild-image-builder
    ```
 
-4. Trigger the first build:
-   ```bash
-   aws codebuild start-build --project-name coder-codebuild-image-builder
-   ```
-
-## Using the image in coder-ce-cloudformation.yaml
-
-Replace the `Image` property in the BuildProject Environment with the
-`ECRPublicRepositoryUri` output value:
-
-```yaml
-Image: public.ecr.aws/YOUR_ALIAS/coder-codebuild:latest
-```
-
-The pre_build phase then simplifies to just generating the cluster config — no more downloading binaries.
+Tags are immutable: the build fails if `ImageVersion` already exists. To ship a change, bump `ImageVersion`, then update the `DeployImageUri` default in `coder-ce-cloudformation.yaml` to match.
