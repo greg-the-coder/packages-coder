@@ -15,8 +15,13 @@
 #   AWS_DEFAULT_REGION  Region for ECR and the Catalog API (default: us-east-1)
 #   CFN_TEMPLATE_URL    CloudFormation template URL (default: the S3 URL below)
 #   DELIVERY_TITLE      Delivery option title (default: derived from VERSION)
+#   CE_IMAGE_REPOSITORY ECR Public repository of the deployment image
+#                       (default: see ce_common.sh)
 # ---------------------------------------------------------------------------
 set -euo pipefail
+
+# shellcheck source=SCRIPTDIR/ce_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ce_common.sh"
 
 VERSION="${VERSION:-}"
 PRODUCT_IDENTIFIER="${PRODUCT_IDENTIFIER:-}"
@@ -55,6 +60,13 @@ echo ""
 # --- Make sure the launch template is reachable before publishing a link to it ---
 if ! curl -fsSI "${CFN_TEMPLATE_URL}" > /dev/null; then
   echo "ERROR: CloudFormation template ${CFN_TEMPLATE_URL} is not publicly readable. Run sync_ce_assets.sh first."
+  exit 1
+fi
+
+# --- The template's CodeBuild project runs <repository>:<CoderVersion> ---
+DEPLOY_IMAGE="${CE_IMAGE_REPOSITORY:-${CE_IMAGE_REPOSITORY_DEFAULT}}:${CODER_VERSION}"
+if ! public_image_exists "${DEPLOY_IMAGE}"; then
+  echo "ERROR: deployment image ${DEPLOY_IMAGE} was not found. Run publish_ce_image.sh first."
   exit 1
 fi
 

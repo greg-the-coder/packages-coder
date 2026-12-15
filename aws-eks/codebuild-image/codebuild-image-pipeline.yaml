@@ -8,15 +8,19 @@ Description: >
 Parameters:
   ECRPublicRepositoryName:
     Type: String
-    Default: coder-ce-codebuild
-    Description: Name of the public ECR repository
+    Default: coder-codebuild
+    Description: >-
+      Name of the public ECR repository. The repository is kept when this
+      stack is deleted.
 
   ImageVersion:
     Type: String
-    Default: "1.0.0"
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    ConstraintDescription: Must be a Coder version such as 2.39.6 (never latest).
     Description: >-
-      Immutable image tag to build. Must match the DeployImageUri default in
-      aws-eks/coder-ce-cloudformation.yaml. Bump it for every rebuild.
+      Coder version to tag the image with, for example 2.39.6.
+      coder-ce-cloudformation.yaml runs <repository>:<CoderVersion>.
+      Tags are immutable.
 
   SourceBucket:
     Type: String
@@ -30,9 +34,11 @@ Parameters:
 Resources:
 
   #####################################
-  # Lambda – Create ECR Public repo
-  # and discover the registry alias
-  # (works from any region)
+  # Lambda – Create the ECR Public repo
+  # if needed and discover the registry
+  # alias (works from any region). The
+  # repo is shared, so stack deletion
+  # leaves it in place.
   #####################################
   ECRPublicRepoRole:
     Type: AWS::IAM::Role
@@ -54,7 +60,6 @@ Resources:
               - Effect: Allow
                 Action:
                   - ecr-public:CreateRepository
-                  - ecr-public:DeleteRepository
                   - ecr-public:DescribeRepositories
                   - ecr-public:DescribeRegistries
                 Resource: "*"
@@ -85,11 +90,8 @@ Resources:
 
               try:
                   if event["RequestType"] == "Delete":
-                      try:
-                          ecr.delete_repository(repositoryName=repo_name, force=True)
-                          logger.info(f"Deleted repo {repo_name}")
-                      except ecr.exceptions.RepositoryNotFoundException:
-                          logger.info("Repo already gone, nothing to delete")
+                      # Other stacks and projects pull from this repo.
+                      logger.info(f"Retaining repo {repo_name}")
                       send(event, context, "SUCCESS", {}, repo_name)
                       return
 

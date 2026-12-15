@@ -2,7 +2,9 @@
 
 Container image for the CodeBuild job in [`coder-ce-cloudformation.yaml`](../coder-ce-cloudformation.yaml), which runs [`coder-ce-deploy.sh`](../coder-ce-deploy.sh) to deploy and tear down Coder on EKS.
 
-The template pins it with the `DeployImageUri` parameter, default `public.ecr.aws/coder/coder-ce-codebuild:1.0.0`. **Publish that tag before syncing a template that references it.** `sync_ce_assets.sh` refuses to upload the template while the image is missing.
+The template runs `<DeployImageRepository>:<CoderVersion>`, by default `public.ecr.aws/v1u7c9b4/coder-codebuild:<CoderVersion>`. Each Coder version has its own tag. Tags are immutable, and nothing here writes `latest`, which other projects consume.
+
+`sync_ce_assets.sh` refuses to upload the template until the tag for its default `CoderVersion` exists, and `submit_ce.sh` refuses to publish a Marketplace version until that version's tag exists.
 
 ## Contents
 
@@ -16,11 +18,21 @@ Base: `public.ecr.aws/amazonlinux/amazonlinux:2023`, pinned by digest.
 | Helm | 3.22.2 | SHA-256 |
 | git, curl, jq, tar, gzip, unzip | Amazon Linux 2023 packages | dnf |
 
-Versions and checksums are build args at the top of the [`Dockerfile`](./Dockerfile). When you bump a tool, update its checksum from the upstream release and publish a new `ImageVersion`.
+Versions and checksums are build args at the top of the [`Dockerfile`](./Dockerfile). When you bump a tool, update its checksum from the upstream release. The change ships in the image for the next Coder version; existing tags are not rebuilt.
 
 ## Publishing a version
 
-Run this in the AWS account that owns the `coder` ECR Public registry alias.
+The release workflow runs [`publish_ce_image.sh`](../../.github/workflows/aws/publish_ce_image.sh) for every stable Coder release. To publish manually, with docker and credentials for the account that owns the `v1u7c9b4` ECR Public alias:
+
+```bash
+VERSION=2.39.6 ./.github/workflows/aws/publish_ce_image.sh
+```
+
+The script does nothing if the tag already exists.
+
+### Building in CodeBuild instead
+
+[`codebuild-image-pipeline.yaml`](./codebuild-image-pipeline.yaml) builds the same image in CodeBuild. It reuses the `coder-codebuild` repository if it exists and keeps it when the stack is deleted.
 
 1. Zip this directory and upload it to S3:
 
@@ -30,14 +42,14 @@ Run this in the AWS account that owns the `coder` ECR Public registry alias.
    aws s3 cp codebuild-image-source.zip s3://YOUR_BUCKET/codebuild-image-source.zip
    ```
 
-2. Deploy or update the pipeline stack. The ECR Public repository and alias are discovered automatically:
+2. Deploy or update the pipeline stack with the Coder version to tag:
 
    ```bash
    aws cloudformation deploy \
      --region us-east-1 \
      --template-file codebuild-image/codebuild-image-pipeline.yaml \
      --stack-name coder-ce-codebuild-image \
-     --parameter-overrides SourceBucket=YOUR_BUCKET ImageVersion=1.0.0 \
+     --parameter-overrides SourceBucket=YOUR_BUCKET ImageVersion=2.39.6 \
      --capabilities CAPABILITY_IAM
    ```
 
@@ -47,4 +59,4 @@ Run this in the AWS account that owns the `coder` ECR Public registry alias.
    aws codebuild start-build --region us-east-1 --project-name coder-ce-codebuild-image-builder
    ```
 
-Tags are immutable: the build fails if `ImageVersion` already exists. To ship a change, bump `ImageVersion`, then update the `DeployImageUri` default in `coder-ce-cloudformation.yaml` to match.
+The build fails if the tag already exists.

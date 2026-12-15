@@ -27,7 +27,7 @@ Metadata:
       - Label:
           default: Advanced
         Parameters:
-          - DeployImageUri
+          - DeployImageRepository
           - AssetsBucketName
           - AssetsPrefix
           - DeploymentTimeoutSeconds
@@ -48,8 +48,8 @@ Metadata:
         default: Database name
       DatabaseMasterUsername:
         default: Database master username
-      DeployImageUri:
-        default: Deployment image
+      DeployImageRepository:
+        default: Deployment image repository
       AssetsBucketName:
         default: Assets bucket
       AssetsPrefix:
@@ -114,10 +114,14 @@ Parameters:
     Default: coder
     AllowedPattern: '^[a-z][a-z0-9_]{0,15}$'
 
-  DeployImageUri:
-    Description: Container image for the CodeBuild deployment job (built from aws-eks/codebuild-image in coder/packages).
+  DeployImageRepository:
+    Description: >-
+      Container image repository for the CodeBuild deployment job (built from
+      aws-eks/codebuild-image in coder/packages). The tag is the Coder version.
     Type: String
-    Default: public.ecr.aws/coder/coder-ce-codebuild:1.0.0
+    Default: public.ecr.aws/v1u7c9b4/coder-codebuild
+    AllowedPattern: '^[a-z0-9.-]+(/[a-z0-9._-]+)+$'
+    ConstraintDescription: An image repository without a tag, for example public.ecr.aws/<alias>/<name>.
 
   AssetsBucketName:
     Description: S3 bucket containing the deployment assets.
@@ -804,7 +808,7 @@ Resources:
       Environment:
         Type: LINUX_CONTAINER
         ComputeType: BUILD_GENERAL1_SMALL
-        Image: !Ref DeployImageUri
+        Image: !Sub '${DeployImageRepository}:${CoderVersion}'
         ImagePullCredentialsType: CODEBUILD
         EnvironmentVariables:
           - Name: CODER_CE_ACTION

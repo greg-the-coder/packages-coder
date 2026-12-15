@@ -59,18 +59,26 @@ Marketplace versions published before these files existed launch `community-edit
 
 On a stable Coder release, `coder/coder` dispatches `coder-release` to [`machine_images.yaml`](../.github/workflows/machine_images.yaml), which:
 
-1. Uploads the four files above to S3 with [`sync_ce_assets.sh`](../.github/workflows/aws/sync_ce_assets.sh). The template is uploaded last, and only if the deployment image it pins (`DeployImageUri`) exists in ECR Public.
-2. Runs [`submit_ce.sh`](../.github/workflows/aws/submit_ce.sh). It checks that the template is publicly readable, pushes `ghcr.io/coder/coder:vX.Y.Z` to the Marketplace ECR repository, and submits an `AddDeliveryOptions` change set. The new version's launch link is a CloudFormation quick-create URL for `coder-ce-cloudformation.yaml` with `CoderVersion` set.
+1. Builds [`codebuild-image/`](./codebuild-image/) and pushes it to ECR Public as `public.ecr.aws/v1u7c9b4/coder-codebuild:X.Y.Z` with [`publish_ce_image.sh`](../.github/workflows/aws/publish_ce_image.sh). The template's CodeBuild job runs `<DeployImageRepository>:<CoderVersion>`, so every Coder version a stack can launch needs its own tag. Tags are immutable: an existing tag is left alone, and `latest` is never written (other projects consume it).
+2. Uploads the four files above to S3 with [`sync_ce_assets.sh`](../.github/workflows/aws/sync_ce_assets.sh). The template is uploaded last, and only if the image for its default `CoderVersion` exists.
+3. Runs [`submit_ce.sh`](../.github/workflows/aws/submit_ce.sh). It checks that the template is publicly readable and that the deployment image for the release exists, pushes `ghcr.io/coder/coder:vX.Y.Z` to the Marketplace ECR repository, and submits an `AddDeliveryOptions` change set. The new version's launch link is a CloudFormation quick-create URL for `coder-ce-cloudformation.yaml` with `CoderVersion` set.
 
-Both steps run with the `publish` environment's OIDC role. That role needs `s3:PutObject` on `arn:aws:s3:::codermktplc-assets/community-edition/coder-ce-*`.
+All three steps run with the `publish` environment's OIDC role. That role needs:
 
-**Updating defaults:** `CoderVersion` and `KubernetesVersion` in `coder-ce-cloudformation.yaml` default to the latest stable Coder release and the latest EKS Kubernetes version. Marketplace launches pass `CoderVersion` explicitly, so the default only affects direct launches. Tool versions live in [`codebuild-image/Dockerfile`](./codebuild-image/Dockerfile).
+- `s3:PutObject` on `arn:aws:s3:::codermktplc-assets/community-edition/coder-ce-*`.
+- `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` on `*`.
+- `ecr-public:BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`, `PutImage` and `DescribeImages` on the `coder-codebuild` repository in the account that owns the `v1u7c9b4` registry alias. If that is a different account, the role must be able to reach it.
+
+**Updating defaults:** `CoderVersion` and `KubernetesVersion` in `coder-ce-cloudformation.yaml` default to the latest stable Coder release and the latest EKS Kubernetes version. Marketplace launches pass `CoderVersion` explicitly, so the default only affects direct launches. Before changing the default, publish the deployment image for that version. Tool versions live in [`codebuild-image/Dockerfile`](./codebuild-image/Dockerfile); changes ship with the next Coder version's image.
 
 ## Manual publishing
 
 Run these from the repository root with seller-account credentials, for example in AWS CloudShell in `us-east-1`:
 
 ```bash
+# Build and push the deployment image for a Coder version (needs docker)
+VERSION=2.39.6 ./.github/workflows/aws/publish_ce_image.sh
+
 # Preview, then upload the assets
 DRY_RUN=1 ./.github/workflows/aws/sync_ce_assets.sh
 ./.github/workflows/aws/sync_ce_assets.sh
