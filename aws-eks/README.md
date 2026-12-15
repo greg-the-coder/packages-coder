@@ -31,9 +31,10 @@ Marketplace versions published before these files existed launch `community-edit
    4. Installs Coder with Helm.
    5. Restricts the NLB to CloudFront's origin-facing IP ranges.
    6. Creates the first admin over a port-forward, before the deployment is reachable.
-   7. Points CloudFront at the NLB.
-   8. Checks `/api/v2/buildinfo` through CloudFront.
-   9. Signals the stack. Any failure signals the stack immediately.
+   7. Configures the Coder Agents providers and models that `EnableBedrockAnthropic` and `EnableBedrockOpenAI` turn on.
+   8. Points CloudFront at the NLB.
+   9. Checks `/api/v2/buildinfo` through CloudFront.
+   10. Signals the stack. Any failure signals the stack immediately.
 3. **Stack deletion** runs `coder-ce-deploy.sh teardown` before the network is deleted:
    1. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes.
    2. Deletes the EKS cluster and leftover security groups.
@@ -50,12 +51,27 @@ Marketplace versions published before these files existed launch `community-edit
 
 In Kubernetes workspace templates, set the namespace to `coder-ws` (the `WorkspaceNamespace` output) and the pod's `service_account_name` to `coder-ws` (`WorkspaceServiceAccount`). Workspaces in `coder` fail, because coderd can't create pods there.
 
+### Coder Agents (Amazon Bedrock)
+
+Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents:
+
+| Parameter | Provider | Models | Bedrock API |
+| --- | --- | --- | --- |
+| `EnableBedrockAnthropic` | `aws-bedrock-anthropic` ("AWS Bedrock (Anthropic)") | Claude Sonnet 5.5 (`us.anthropic.claude-sonnet-5-5`, the default model) and Claude Haiku 5.5 (`us.anthropic.claude-haiku-5-5`) | `bedrock-runtime` InvokeModel, US cross-Region inference profiles |
+| `EnableBedrockOpenAI` | `aws-bedrock-openai` ("AWS Bedrock (OpenAI)") | GPT-6.2 Sol (`openai.gpt-6.2-sol`, the default model when Claude is off) and GPT-6 Luna (`openai.gpt-6-luna`) | `bedrock-mantle` Responses API |
+
+- Both providers call Bedrock in `us-east-1`, whatever Region the stack runs in: `bedrock-mantle` serves these GPT models only there, and the Claude profiles route within the US.
+- coderd signs Bedrock requests with `CoderServerRole` through EKS Pod Identity. No AWS keys or Bedrock API keys are stored in Coder or Secrets Manager.
+- Each parameter also adds the matching Bedrock policy to `CoderServerRole`, limited to these models. It includes `aws-marketplace:Subscribe` for these models' Marketplace products only, so the first invocation can subscribe the account to them. The account needs a valid payment method for AWS Marketplace.
+- Turning a parameter off on a stack update disables that provider in Coder and removes the policy. Models and providers you add or change in Coder are left alone, apart from the four models above, which a re-run resets to these settings.
+- The deployment job signs in as the first admin to configure Coder. If that admin's password was changed, a re-run skips this step with a warning.
+
 ### IAM
 
 | Role | Used by | Permissions |
 | --- | --- | --- |
 | `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, `/coder-ce/<cluster>/*` SSM parameters, and passing the two pod roles |
-| `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster |
+| `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster. When enabled, invoking the Coder Agents models above on Bedrock and subscribing to their Marketplace products |
 | `CoderWorkspaceRole` | Workspace pods (EKS Pod Identity, `coder-ws/coder-ws` service account only) | None. Attach policies to the `CoderWorkspaceRoleArn` output to give workspaces AWS access |
 | `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project |
 
