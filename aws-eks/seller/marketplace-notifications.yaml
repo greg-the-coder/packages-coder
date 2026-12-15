@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  EventBridge rules that send email notifications when an AWS Marketplace
+  Catalog API changeset succeeds, fails, or is cancelled. Deploy once in
+  us-east-1 (where Marketplace Catalog API events are emitted).
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive Marketplace changeset notifications
+
+Resources:
+
+  MarketplaceNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: marketplace-changeset-notifications
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref MarketplaceNotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  MarketplaceNotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref MarketplaceNotificationTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref MarketplaceNotificationTopic
+
+  ChangeSetSucceededRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: marketplace-changeset-succeeded
+      Description: Fires when a Marketplace changeset succeeds
+      EventPattern:
+        source:
+          - aws.marketplacecatalog
+        detail-type:
+          - "Change Set Succeeded"
+      Targets:
+        - Id: sns-success
+          Arn: !Ref MarketplaceNotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              changeSetId: "$.detail.changeSetId"
+              changeSetName: "$.detail.changeSetName"
+            InputTemplate: |
+              "AWS Marketplace changeset SUCCEEDED. ChangeSetId: <changeSetId>, Name: <changeSetName>"
+
+  ChangeSetFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: marketplace-changeset-failed
+      Description: Fires when a Marketplace changeset fails
+      EventPattern:
+        source:
+          - aws.marketplacecatalog
+        detail-type:
+          - "Change Set Failed"
+      Targets:
+        - Id: sns-failure
+          Arn: !Ref MarketplaceNotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              changeSetId: "$.detail.changeSetId"
+              changeSetName: "$.detail.changeSetName"
+            InputTemplate: |
+              "AWS Marketplace changeset FAILED. ChangeSetId: <changeSetId>, Name: <changeSetName>. Check the Marketplace Management Portal for details."
+
+  ChangeSetCancelledRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: marketplace-changeset-cancelled
+      Description: Fires when a Marketplace changeset is cancelled
+      EventPattern:
+        source:
+          - aws.marketplacecatalog
+        detail-type:
+          - "Change Set Cancelled"
+      Targets:
+        - Id: sns-cancelled
+          Arn: !Ref MarketplaceNotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              changeSetId: "$.detail.changeSetId"
+              changeSetName: "$.detail.changeSetName"
+            InputTemplate: |
+              "AWS Marketplace changeset CANCELLED. ChangeSetId: <changeSetId>, Name: <changeSetName>"
+
+Outputs:
+  SNSTopicArn:
+    Description: SNS topic ARN for Marketplace notifications
+    Value: !Ref MarketplaceNotificationTopic

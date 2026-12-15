@@ -1,0 +1,1083 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Coder Community Edition on Amazon EKS (AWS Marketplace). Creates a VPC,
+  Aurora PostgreSQL Serverless v2, an EKS Auto Mode cluster, and a CloudFront
+  distribution, then installs Coder with Helm from a CodeBuild job.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Coder
+        Parameters:
+          - CoderVersion
+          - CoderAdminEmail
+          - CoderAdminUsername
+      - Label:
+          default: Amazon EKS
+        Parameters:
+          - EKSClusterName
+          - KubernetesVersion
+          - ClusterAdminPrincipalArn
+      - Label:
+          default: Database
+        Parameters:
+          - DatabaseName
+          - DatabaseMasterUsername
+      - Label:
+          default: Advanced
+        Parameters:
+          - DeployImageRepository
+          - AssetsBucketName
+          - AssetsPrefix
+          - DeploymentTimeoutSeconds
+    ParameterLabels:
+      CoderVersion:
+        default: Coder version
+      CoderAdminEmail:
+        default: Admin email
+      CoderAdminUsername:
+        default: Admin username
+      EKSClusterName:
+        default: EKS cluster name
+      KubernetesVersion:
+        default: Kubernetes version
+      ClusterAdminPrincipalArn:
+        default: Cluster admin IAM principal (optional)
+      DatabaseName:
+        default: Database name
+      DatabaseMasterUsername:
+        default: Database master username
+      DeployImageRepository:
+        default: Deployment image repository
+      AssetsBucketName:
+        default: Assets bucket
+      AssetsPrefix:
+        default: Assets prefix
+      DeploymentTimeoutSeconds:
+        default: Deployment timeout (seconds)
+
+Parameters:
+  CoderVersion:
+    Description: Coder version to install (the latest stable release by default).
+    Type: String
+    Default: "2.39.6"
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    ConstraintDescription: Use a version such as 2.39.6, without a leading "v".
+
+  CoderAdminEmail:
+    Description: Email address of the first Coder admin (Owner). Its generated password is stored in Secrets Manager.
+    Type: String
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Enter a valid email address.
+
+  CoderAdminUsername:
+    Description: Username of the first Coder admin.
+    Type: String
+    Default: admin
+    AllowedPattern: '^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$'
+    MaxLength: 32
+    ConstraintDescription: Letters, numbers, and single hyphens between them; up to 32 characters.
+
+  EKSClusterName:
+    Description: Name of the EKS cluster. Also used as the prefix for other resource names.
+    Type: String
+    Default: coder-ce
+    # Kept short so eksctl's generated IAM role names keep the
+    # eksctl-<cluster>- prefix that CoderDeployRole is scoped to.
+    AllowedPattern: '^[a-z][a-z0-9-]{0,18}[a-z0-9]$'
+    ConstraintDescription: 2-20 lowercase letters, numbers, and hyphens, starting with a letter.
+
+  KubernetesVersion:
+    Description: Kubernetes version for the EKS cluster.
+    Type: String
+    Default: "1.37"
+    AllowedPattern: '^1\.[0-9]+$'
+
+  ClusterAdminPrincipalArn:
+    Description: >-
+      Optional IAM role or user ARN to grant EKS cluster admin access (for kubectl).
+      Leave empty to grant access only to the deployment role.
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$'
+
+  DatabaseName:
+    Description: Name of the Coder database.
+    Type: String
+    Default: coder
+    AllowedPattern: '^[a-z][a-z0-9_]{0,62}$'
+
+  DatabaseMasterUsername:
+    Description: Aurora master username. RDS generates and stores the password in Secrets Manager.
+    Type: String
+    Default: coder
+    AllowedPattern: '^[a-z][a-z0-9_]{0,15}$'
+
+  DeployImageRepository:
+    Description: >-
+      Container image repository for the CodeBuild deployment job (built from
+      aws-eks/codebuild-image in coder/packages). The tag is the Coder version.
+    Type: String
+    Default: public.ecr.aws/v1u7c9b4/coder-codebuild
+    AllowedPattern: '^[a-z0-9.-]+(/[a-z0-9._-]+)+$'
+    ConstraintDescription: An image repository without a tag, for example public.ecr.aws/<alias>/<name>.
+
+  AssetsBucketName:
+    Description: S3 bucket containing the deployment assets.
+    Type: String
+    Default: codermktplc-assets
+
+  AssetsPrefix:
+    Description: S3 key prefix of the deployment assets, with a trailing slash.
+    Type: String
+    Default: community-edition/
+
+  DeploymentTimeoutSeconds:
+    Description: How long CloudFormation waits for the deployment job to finish.
+    Type: Number
+    Default: 3600
+    MinValue: 1800
+    MaxValue: 7200
+
+Resources:
+  ################## Logging #################
+
+  CloudFrontLoggingBucket:
+    Type: AWS::S3::Bucket
+    # Kept on stack deletion so access logs survive; expires objects after 90 days.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # CloudFront standard logging writes with ACLs, which need
+      # BucketOwnerPreferred. Public access stays fully blocked.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-cloudfront-logs'
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## CloudFront #################
+
+  CoderCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub 'Coder Community Edition (${EKSClusterName})'
+        Enabled: true
+        PriceClass: PriceClass_100
+        Logging:
+          Bucket: !GetAtt CloudFrontLoggingBucket.DomainName
+          IncludeCookies: false
+          Prefix: cloudfront-logs/
+        Origins:
+          # Replaced with the Coder NLB hostname by coder-ce-deploy.sh.
+          - Id: coder-nlb-origin
+            DomainName: placeholder.example.com
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 120
+              OriginKeepaliveTimeout: 30
+        DefaultCacheBehavior:
+          TargetOriginId: coder-nlb-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          ForwardedValues:
+            QueryString: true
+            Cookies:
+              Forward: all
+            Headers:
+              - "*"
+          MinTTL: 0
+          DefaultTTL: 0
+          MaxTTL: 0
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-cloudfront'
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## Encryption #################
+
+  CoderKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}): EKS secrets and CodeBuild encryption'
+      Enabled: true
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableIAMPolicies
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-kms'
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## Secrets #################
+
+  CoderAdminPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      # Name left to CloudFormation so a redeploy doesn't collide with a secret
+      # that is still pending deletion.
+      Description: !Sub 'Password of the first Coder admin (${CoderAdminUsername}) for ${EKSClusterName}'
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+        RequireEachIncludedType: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-admin-password'
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## IAM #################
+
+  # Used only by the CodeBuild deployment job: creates and deletes the EKS
+  # cluster (eksctl), installs Coder, and updates CloudFront. Scoped to the
+  # permissions in eksctl's documented minimum IAM policies plus this stack's
+  # resources.
+  CoderDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) deployment job'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${EKSClusterName}-deploy'
+      Policies:
+        - PolicyName: coder-ce-deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: BuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${EKSClusterName}-deploy*'
+              - Sid: EksctlCloudFormation
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/eksctl-${EKSClusterName}-*/*'
+              - Sid: EksctlCloudFormationRead
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ListStacks
+                Resource: '*'
+              # eksctl's documented minimum (AmazonEC2FullAccess) for VPC-attached
+              # cluster resources; the stack's VPC is dedicated to this cluster.
+              - Sid: EksctlEc2
+                Effect: Allow
+                Action: ec2:*
+                Resource: '*'
+              - Sid: LoadBalancerRead
+                Effect: Allow
+                Action: elasticloadbalancing:Describe*
+                Resource: '*'
+              - Sid: EksCluster
+                Effect: Allow
+                Action: eks:*
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${EKSClusterName}'
+                  - !Sub 'arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:*/${EKSClusterName}/*'
+              - Sid: EksRead
+                Effect: Allow
+                Action:
+                  - eks:DescribeAddonVersions
+                  - eks:DescribeClusterVersions
+                  - eks:ListClusters
+                  - eks:ListAccessPolicies
+                Resource: '*'
+              - Sid: EksctlIam
+                Effect: Allow
+                Action:
+                  - iam:CreateInstanceProfile
+                  - iam:DeleteInstanceProfile
+                  - iam:GetInstanceProfile
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                  - iam:ListInstanceProfilesForRole
+                  - iam:GetRole
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListRolePolicies
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PassRole
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/eksctl-${EKSClusterName}-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/eksctl-${EKSClusterName}-*'
+              - Sid: EksctlIamPolicies
+                Effect: Allow
+                Action:
+                  - iam:CreatePolicy
+                  - iam:DeletePolicy
+                  - iam:GetPolicy
+                  - iam:ListPolicyVersions
+                  - iam:TagPolicy
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/eksctl-${EKSClusterName}-*'
+              - Sid: EksctlIamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetPolicy
+                  - iam:ListPolicyVersions
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+                  - !Sub 'arn:${AWS::Partition}:iam::aws:policy/*'
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName:
+                      - eks.amazonaws.com
+                      - eks-nodegroup.amazonaws.com
+                      - autoscaling.amazonaws.com
+                      - elasticloadbalancing.amazonaws.com
+                      - spot.amazonaws.com
+              - Sid: PassCoderServerRole
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:PassRole
+                Resource: !GetAtt CoderServerRole.Arn
+              - Sid: EksctlSsmRead
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aws/*'
+              - Sid: DeploymentParameters
+                Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:DeleteParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/coder-ce/${EKSClusterName}/*'
+              - Sid: EksctlLogs
+                Effect: Allow
+                Action: logs:PutRetentionPolicy
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/${EKSClusterName}/*'
+              - Sid: Kms
+                Effect: Allow
+                Action:
+                  - kms:CreateGrant
+                  - kms:DescribeKey
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:ReEncrypt*
+                  - kms:GenerateDataKey*
+                Resource: !GetAtt CoderKmsKey.Arn
+              - Sid: Secrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref CoderAdminPasswordSecret
+                  - !GetAtt CoderAuroraCluster.MasterUserSecret.SecretArn
+              - Sid: CloudFront
+                Effect: Allow
+                Action:
+                  - cloudfront:GetDistribution
+                  - cloudfront:GetDistributionConfig
+                  - cloudfront:UpdateDistribution
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CoderCloudFrontDistribution}'
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  # Assumed by the coderd pod through EKS Pod Identity. Its only permission is
+  # connecting to this stack's Aurora cluster as the coder_iam database role.
+  CoderServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) coderd server'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:RequestTag/eks-cluster-name: !Ref EKSClusterName
+                aws:RequestTag/kubernetes-namespace: coder
+                aws:RequestTag/kubernetes-service-account: coder
+      Policies:
+        - PolicyName: coder-ce-server
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DatabaseIamAuth
+                Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${CoderAuroraCluster.DBClusterResourceId}/coder_iam'
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## VPC #####################
+
+  CoderVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 192.168.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-vpc'
+        - Key: alpha.eksctl.io/cluster-name
+          Value: !Ref EKSClusterName
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-igw'
+        - Key: coder:edition
+          Value: community
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref CoderVPC
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CoderVPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 192.168.0.0/19
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-public-1'
+        - Key: kubernetes.io/role/elb
+          Value: '1'
+        - Key: coder:edition
+          Value: community
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CoderVPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 192.168.32.0/19
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-public-2'
+        - Key: kubernetes.io/role/elb
+          Value: '1'
+        - Key: coder:edition
+          Value: community
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CoderVPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 192.168.96.0/19
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-private-1'
+        - Key: kubernetes.io/role/internal-elb
+          Value: '1'
+        - Key: coder:edition
+          Value: community
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CoderVPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 192.168.128.0/19
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-private-2'
+        - Key: kubernetes.io/role/internal-elb
+          Value: '1'
+        - Key: coder:edition
+          Value: community
+
+  NatGateway1EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-nat-1'
+        - Key: coder:edition
+          Value: community
+
+  NatGateway2EIP:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-nat-2'
+        - Key: coder:edition
+          Value: community
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway1EIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-nat-1'
+        - Key: coder:edition
+          Value: community
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway2EIP.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-nat-2'
+        - Key: coder:edition
+          Value: community
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref CoderVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-public'
+        - Key: coder:edition
+          Value: community
+
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref CoderVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-private-1'
+        - Key: coder:edition
+          Value: community
+
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref CoderVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-private-2'
+        - Key: coder:edition
+          Value: community
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      SubnetId: !Ref PrivateSubnet2
+
+  ################## Aurora PostgreSQL #####################
+
+  AuroraSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Aurora PostgreSQL for ${EKSClusterName}'
+      VpcId: !Ref CoderVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 192.168.0.0/16
+          Description: PostgreSQL from the VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS for AWS API calls
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 192.168.0.0/16
+          Description: PostgreSQL within the VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EKSClusterName}-aurora'
+        - Key: coder:edition
+          Value: community
+
+  CoderAuroraSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${EKSClusterName}-aurora-subnet-group'
+      DBSubnetGroupDescription: !Sub 'Aurora PostgreSQL for ${EKSClusterName}'
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  CoderAuroraCluster:
+    Type: AWS::RDS::DBCluster
+    # A final snapshot is kept when the stack is deleted, without leaving a
+    # running (billed) database behind.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBClusterIdentifier: !Sub '${EKSClusterName}-aurora'
+      Engine: aurora-postgresql
+      # Latest Aurora PostgreSQL release on the newest major Coder tests against
+      # (PostgreSQL 17 in Coder's CI; 13 is the minimum).
+      EngineVersion: '17.11'
+      MasterUsername: !Ref DatabaseMasterUsername
+      # RDS generates the master password and stores it in Secrets Manager.
+      # It is only used once, to create the passwordless coder_iam role.
+      ManageMasterUserPassword: true
+      # coderd connects with short-lived RDS IAM auth tokens (CODER_PG_AUTH=awsiamrds).
+      EnableIAMDatabaseAuthentication: true
+      DatabaseName: !Ref DatabaseName
+      Port: 5432
+      DBSubnetGroupName: !Ref CoderAuroraSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+      BackupRetentionPeriod: 3
+      StorageEncrypted: true
+      CopyTagsToSnapshot: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 0.5
+        MaxCapacity: 128.0
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  CoderAuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub '${EKSClusterName}-aurora-instance'
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref CoderAuroraCluster
+      PubliclyAccessible: false
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  ################## Deployment #####################
+
+  CoderDeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${EKSClusterName}-deploy'
+      Description: !Sub 'Deploys and tears down Coder Community Edition on ${EKSClusterName}'
+      ServiceRole: !GetAtt CoderDeployRole.Arn
+      EncryptionKey: !GetAtt CoderKmsKey.Arn
+      TimeoutInMinutes: 120
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Sub '/aws/codebuild/${EKSClusterName}-deploy'
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: !Sub '${DeployImageRepository}:${CoderVersion}'
+        ImagePullCredentialsType: CODEBUILD
+        EnvironmentVariables:
+          - Name: CODER_CE_ACTION
+            Value: deploy
+          - Name: ASSETS_BASE_URL
+            Value: !Sub 'https://${AssetsBucketName}.s3.us-east-1.amazonaws.com/${AssetsPrefix}'
+          - Name: STACK_NAME
+            Value: !Ref AWS::StackName
+          - Name: AWS_PARTITION
+            Value: !Ref AWS::Partition
+          - Name: EKS_CLUSTER_NAME
+            Value: !Ref EKSClusterName
+          - Name: KUBERNETES_VERSION
+            Value: !Ref KubernetesVersion
+          - Name: CODER_VERSION
+            Value: !Ref CoderVersion
+          - Name: CLUSTER_ADMIN_PRINCIPAL_ARN
+            Value: !Ref ClusterAdminPrincipalArn
+          - Name: KMS_KEY_ARN
+            Value: !GetAtt CoderKmsKey.Arn
+          - Name: CODER_SERVER_ROLE_ARN
+            Value: !GetAtt CoderServerRole.Arn
+          - Name: VPC_ID
+            Value: !Ref CoderVPC
+          - Name: PUBLIC_SUBNET_1
+            Value: !Ref PublicSubnet1
+          - Name: PUBLIC_SUBNET_1_AZ
+            Value: !GetAtt PublicSubnet1.AvailabilityZone
+          - Name: PUBLIC_SUBNET_2
+            Value: !Ref PublicSubnet2
+          - Name: PUBLIC_SUBNET_2_AZ
+            Value: !GetAtt PublicSubnet2.AvailabilityZone
+          - Name: PRIVATE_SUBNET_1
+            Value: !Ref PrivateSubnet1
+          - Name: PRIVATE_SUBNET_1_AZ
+            Value: !GetAtt PrivateSubnet1.AvailabilityZone
+          - Name: PRIVATE_SUBNET_2
+            Value: !Ref PrivateSubnet2
+          - Name: PRIVATE_SUBNET_2_AZ
+            Value: !GetAtt PrivateSubnet2.AvailabilityZone
+          - Name: PRESERVED_SECURITY_GROUP_IDS
+            Value: !Ref AuroraSecurityGroup
+          - Name: DB_HOST
+            Value: !GetAtt CoderAuroraCluster.Endpoint.Address
+          - Name: DB_PORT
+            Value: !GetAtt CoderAuroraCluster.Endpoint.Port
+          - Name: DB_NAME
+            Value: !Ref DatabaseName
+          - Name: DB_MASTER_USERNAME
+            Type: SECRETS_MANAGER
+            Value: !Sub '${CoderAuroraCluster.MasterUserSecret.SecretArn}:username'
+          - Name: DB_MASTER_PASSWORD
+            Type: SECRETS_MANAGER
+            Value: !Sub '${CoderAuroraCluster.MasterUserSecret.SecretArn}:password'
+          - Name: CODER_ADMIN_EMAIL
+            Value: !Ref CoderAdminEmail
+          - Name: CODER_ADMIN_USERNAME
+            Value: !Ref CoderAdminUsername
+          - Name: CODER_ADMIN_PASSWORD
+            Type: SECRETS_MANAGER
+            Value: !Ref CoderAdminPasswordSecret
+          - Name: CLOUDFRONT_DISTRIBUTION_ID
+            Value: !Ref CoderCloudFrontDistribution
+          - Name: CLOUDFRONT_DOMAIN
+            Value: !GetAtt CoderCloudFrontDistribution.DomainName
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  if ! curl -fsSL --retry 5 -o coder-ce-deploy.sh "${ASSETS_BASE_URL}coder-ce-deploy.sh"; then
+                    reason="Could not download ${ASSETS_BASE_URL}coder-ce-deploy.sh"
+                    echo "ERROR: ${reason}"
+                    if [ "${CODER_CE_ACTION}" = "deploy" ] && [ -n "${WAIT_HANDLE_URL:-}" ]; then
+                      curl -sS -X PUT -H 'Content-Type:' --data-binary \
+                        "$(jq -cn --arg r "$reason" '{Status:"FAILURE",Reason:$r,UniqueId:"coder-ce-deploy",Data:$r}')" \
+                        "${WAIT_HANDLE_URL}" || true
+                    elif [ -n "${CFN_RESPONSE_URL:-}" ]; then
+                      curl -sS -X PUT -H 'Content-Type:' --data-binary \
+                        "$(jq -cn --arg r "$reason" --arg s "${CFN_STACK_ID}" --arg q "${CFN_REQUEST_ID}" \
+                          --arg l "${CFN_LOGICAL_RESOURCE_ID}" --arg p "${CFN_PHYSICAL_RESOURCE_ID}" \
+                          '{Status:"FAILED",Reason:$r,StackId:$s,RequestId:$q,LogicalResourceId:$l,PhysicalResourceId:$p}')" \
+                        "${CFN_RESPONSE_URL}" || true
+                    fi
+                    exit 1
+                  fi
+                  bash coder-ce-deploy.sh "${CODER_CE_ACTION}"
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  CoderDeployTriggerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) deployment trigger'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: coder-ce-deploy-trigger
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:StopBuild
+                  - codebuild:BatchGetBuilds
+                  - codebuild:ListBuildsForProject
+                Resource: !GetAtt CoderDeployProject.Arn
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  # Starts the deployment job on Create/Update (the job signals
+  # CoderDeployWaitCondition) and the teardown job on Delete (the job answers
+  # CloudFormation itself once the cluster is gone).
+  CoderDeployTriggerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: !Sub 'Starts the Coder Community Edition deployment and teardown jobs for ${EKSClusterName}'
+      Handler: index.handler
+      Role: !GetAtt CoderDeployTriggerRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      ReservedConcurrentExecutions: 5
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import urllib.request
+
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          codebuild = boto3.client("codebuild")
+
+
+          def env(name, value):
+              return {"name": name, "value": value, "type": "PLAINTEXT"}
+
+
+          def respond(event, context, physical_id, status, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch log stream {context.log_stream_name}",
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def stop_running_builds(project):
+              ids = codebuild.list_builds_for_project(projectName=project)["ids"][:20]
+              for build in codebuild.batch_get_builds(ids=ids)["builds"] if ids else []:
+                  if build["buildStatus"] == "IN_PROGRESS":
+                      log.info("Stopping build %s", build["id"])
+                      codebuild.stop_build(id=build["id"])
+
+
+          def handler(event, context):
+              request = event["RequestType"]
+              props = event["ResourceProperties"]
+              project = props["ProjectName"]
+              # Stable across updates, so an Update never triggers a Delete.
+              physical_id = event.get("PhysicalResourceId") or f"{project}-trigger"
+              log.info("%s request for %s", request, project)
+              try:
+                  if request == "Delete":
+                      stop_running_builds(project)
+                      build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                          env("CODER_CE_ACTION", "teardown"),
+                          env("CFN_RESPONSE_URL", event["ResponseURL"]),
+                          env("CFN_STACK_ID", event["StackId"]),
+                          env("CFN_REQUEST_ID", event["RequestId"]),
+                          env("CFN_LOGICAL_RESOURCE_ID", event["LogicalResourceId"]),
+                          env("CFN_PHYSICAL_RESOURCE_ID", physical_id),
+                      ])
+                      log.info("Started teardown build %s", build["build"]["id"])
+                      return
+                  build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                      env("CODER_CE_ACTION", "deploy"),
+                      env("WAIT_HANDLE_URL", props["WaitHandleUrl"]),
+                  ])
+                  log.info("Started deployment build %s", build["build"]["id"])
+                  respond(event, context, physical_id, "SUCCESS")
+              except Exception as e:
+                  log.exception("Request failed")
+                  respond(event, context, physical_id, "FAILED", str(e)[:500])
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  CoderDeployTrigger:
+    Type: Custom::CoderDeployTrigger
+    # Deleted first on stack deletion, so the teardown job removes the EKS
+    # cluster and its load balancer before the networking below is deleted.
+    DependsOn:
+      - PublicRoute
+      - PrivateRoute1
+      - PrivateRoute2
+      - PublicSubnet1RouteTableAssociation
+      - PublicSubnet2RouteTableAssociation
+      - PrivateSubnet1RouteTableAssociation
+      - PrivateSubnet2RouteTableAssociation
+      - CoderAuroraInstance
+    Properties:
+      ServiceToken: !GetAtt CoderDeployTriggerFunction.Arn
+      ServiceTimeout: 3600
+      ProjectName: !Ref CoderDeployProject
+      WaitHandleUrl: !Ref CoderDeployWaitHandle
+      # A stack update that changes the Coder version re-runs the deployment
+      # job, which upgrades Coder with Helm.
+      CoderVersion: !Ref CoderVersion
+
+  CoderDeployWaitHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  CoderDeployWaitCondition:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: CoderDeployTrigger
+    Properties:
+      Handle: !Ref CoderDeployWaitHandle
+      Timeout: !Ref DeploymentTimeoutSeconds
+      Count: 1
+
+Outputs:
+  CoderURL:
+    Description: Coder URL
+    Value: !Sub 'https://${CoderCloudFrontDistribution.DomainName}'
+
+  CoderAdminUsername:
+    Description: Username of the first Coder admin
+    Value: !Ref CoderAdminUsername
+
+  CoderAdminPasswordSecretArn:
+    Description: Secrets Manager secret holding the first Coder admin's password
+    Value: !Ref CoderAdminPasswordSecret
+
+  EKSClusterName:
+    Description: EKS cluster name
+    Value: !Ref EKSClusterName
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref CoderCloudFrontDistribution
+
+  DatabaseEndpoint:
+    Description: Aurora PostgreSQL endpoint
+    Value: !Sub '${CoderAuroraCluster.Endpoint.Address}:${CoderAuroraCluster.Endpoint.Port}'
+
+  DeploymentLogs:
+    Description: CloudWatch log group of the deployment job
+    Value: !Sub '/aws/codebuild/${EKSClusterName}-deploy'

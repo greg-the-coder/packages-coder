@@ -98,6 +98,25 @@ jobs:
           MARKETPLACE_ACCESS_ROLE_ARN: ${{ secrets.AWS_MARKETPLACE_ACCESS_ROLE_ARN }}
           PRODUCT_IDENTIFIER: ${{ secrets.AWS_PRODUCT_IDENTIFIER }}
 
+      - name: Publish AWS Marketplace CE deployment image
+        if: >-
+          github.event.client_payload.release_channel == 'stable'
+          || github.event_name == 'workflow_dispatch'
+        run: ./.github/workflows/aws/publish_ce_image.sh
+        continue-on-error: true
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          VERSION: ${{ env.PKR_VAR_coder_version }}
+
+      - name: Sync AWS Marketplace CE assets to S3
+        if: >-
+          github.event.client_payload.release_channel == 'stable'
+          || github.event_name == 'workflow_dispatch'
+        run: ./.github/workflows/aws/sync_ce_assets.sh
+        continue-on-error: true
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+
       - name: Submit image to AWS Marketplace CE
         if: >-
           github.event.client_payload.release_channel == 'stable'

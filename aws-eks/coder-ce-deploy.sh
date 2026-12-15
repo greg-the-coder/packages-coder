@@ -1,0 +1,587 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# Deploy or tear down Coder Community Edition on Amazon EKS.
+#
+# Run by the CodeBuild project in coder-ce-cloudformation.yaml, which
+# downloads this script from the assets bucket and supplies the environment
+# below. Both actions are idempotent and safe to re-run.
+#
+#   coder-ce-deploy.sh deploy     Create the EKS Auto Mode cluster, install
+#                                 Coder, create the first admin, point
+#                                 CloudFront at the NLB, and signal the
+#                                 stack's wait condition.
+#   coder-ce-deploy.sh teardown   Remove everything created outside
+#                                 CloudFormation (load balancer, volumes,
+#                                 EKS cluster, leftover security groups) and
+#                                 answer the stack's Delete request.
+#
+# Environment (set by the CodeBuild project):
+#   EKS_CLUSTER_NAME, KUBERNETES_VERSION, CODER_VERSION, STACK_NAME,
+#   AWS_PARTITION, VPC_ID, {PUBLIC,PRIVATE}_SUBNET_{1,2}[_AZ], KMS_KEY_ARN,
+#   CODER_SERVER_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN, DB_HOST, DB_PORT,
+#   DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*, CODER_ADMIN_EMAIL,
+#   CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*, CLOUDFRONT_DISTRIBUTION_ID,
+#   CLOUDFRONT_DOMAIN, ASSETS_BASE_URL, PRESERVED_SECURITY_GROUP_IDS
+#   (* injected from Secrets Manager)
+# Set by the trigger function per request:
+#   deploy:   WAIT_HANDLE_URL
+#   teardown: CFN_RESPONSE_URL, CFN_STACK_ID, CFN_REQUEST_ID,
+#             CFN_LOGICAL_RESOURCE_ID, CFN_PHYSICAL_RESOURCE_ID
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+ACTION="${1:-${CODER_CE_ACTION:-}}"
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+CLUSTER="${EKS_CLUSTER_NAME:-}"
+PARTITION="${AWS_PARTITION:-aws}"
+NAMESPACE="coder"
+RELEASE="coder"
+DB_IAM_USER="coder_iam"
+SSM_PREFIX="/coder-ce/${CLUSTER}"
+CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
+BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+WORKDIR="$(mktemp -d)"
+PORT_FORWARD_PID=""
+
+log() { printf '>>> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+
+require_env() {
+  local name
+  for name in "$@"; do
+    if [ -z "${!name:-}" ]; then
+      echo "ERROR: ${name} is not set." >&2
+      exit 1
+    fi
+  done
+}
+
+# Retry "$@" up to $1 times, $2 seconds apart.
+retry() {
+  local attempts="$1" delay="$2" i
+  shift 2
+  for ((i = 1; i <= attempts; i++)); do
+    if "$@"; then
+      return 0
+    fi
+    [ "$i" -lt "$attempts" ] && sleep "$delay"
+  done
+  return 1
+}
+
+build_log_hint() {
+  echo "See CodeBuild build ${CODEBUILD_BUILD_ID:-<unknown>} logs for details."
+}
+
+# --- CloudFormation signalling ---------------------------------------------
+
+signal_wait_condition() {
+  local status="$1" reason="$2" body
+  [ -n "${WAIT_HANDLE_URL:-}" ] || return 0
+  body="$(jq -cn --arg s "$status" --arg r "$reason" \
+    '{Status: $s, Reason: $r, UniqueId: "coder-ce-deploy", Data: $r}')"
+  curl -sS -f -X PUT -H 'Content-Type:' --data-binary "$body" "$WAIT_HANDLE_URL" > /dev/null ||
+    warn "could not signal the CloudFormation wait condition"
+}
+
+send_cfn_response() {
+  local status="$1" reason="$2" body
+  [ -n "${CFN_RESPONSE_URL:-}" ] || return 0
+  body="$(jq -cn --arg s "$status" --arg r "$reason" \
+    --arg stack "${CFN_STACK_ID:-}" --arg req "${CFN_REQUEST_ID:-}" \
+    --arg lid "${CFN_LOGICAL_RESOURCE_ID:-}" --arg pid "${CFN_PHYSICAL_RESOURCE_ID:-}" \
+    '{Status: $s, Reason: $r, StackId: $stack, RequestId: $req,
+      LogicalResourceId: $lid, PhysicalResourceId: $pid}')"
+  curl -sS -f -X PUT -H 'Content-Type:' --data-binary "$body" "$CFN_RESPONSE_URL" > /dev/null ||
+    warn "could not send the CloudFormation custom resource response"
+}
+
+on_exit() {
+  local rc=$?
+  set +e
+  stop_port_forward
+  case "$ACTION" in
+    deploy)
+      if [ "$rc" -eq 0 ]; then
+        signal_wait_condition SUCCESS "Coder is available at https://${CLOUDFRONT_DOMAIN}"
+      else
+        signal_wait_condition FAILURE "Coder deployment failed. $(build_log_hint)"
+      fi
+      ;;
+    teardown)
+      if [ "$rc" -eq 0 ]; then
+        send_cfn_response SUCCESS "Coder teardown complete"
+      else
+        send_cfn_response FAILED "Coder teardown failed. $(build_log_hint)"
+      fi
+      ;;
+  esac
+  rm -rf "$WORKDIR"
+  exit "$rc"
+}
+
+# --- Helpers ----------------------------------------------------------------
+
+cluster_exists() {
+  aws eks describe-cluster --name "$CLUSTER" --region "$REGION" > /dev/null 2>&1
+}
+
+update_kubeconfig() {
+  aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" > /dev/null
+}
+
+download_asset() {
+  curl -fsSL --retry 5 -o "${WORKDIR}/$1" "${ASSETS_BASE_URL}$1"
+}
+
+start_port_forward() {
+  kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE}" 18080:80 > "${WORKDIR}/port-forward.log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  if ! retry 30 2 curl -fsS -o /dev/null http://127.0.0.1:18080/healthz; then
+    cat "${WORKDIR}/port-forward.log" >&2
+    echo "ERROR: Coder did not answer on the port-forward." >&2
+    return 1
+  fi
+}
+
+stop_port_forward() {
+  if [ -n "$PORT_FORWARD_PID" ]; then
+    kill "$PORT_FORWARD_PID" 2> /dev/null || true
+    wait "$PORT_FORWARD_PID" 2> /dev/null || true
+    PORT_FORWARD_PID=""
+  fi
+}
+
+# --- Deploy -----------------------------------------------------------------
+
+create_cluster() {
+  if cluster_exists; then
+    log "EKS cluster ${CLUSTER} already exists; skipping creation."
+    return 0
+  fi
+
+  log "Creating EKS Auto Mode cluster ${CLUSTER} (Kubernetes ${KUBERNETES_VERSION}) in ${REGION}"
+  cat > "${WORKDIR}/cluster-config.yaml" << EOF
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: ${CLUSTER}
+  region: ${REGION}
+  version: "${KUBERNETES_VERSION}"
+  tags:
+    coder:edition: community
+    coder:stack: ${STACK_NAME}
+autoModeConfig:
+  enabled: true
+vpc:
+  id: ${VPC_ID}
+  subnets:
+    public:
+      ${PUBLIC_SUBNET_1_AZ}:
+        id: ${PUBLIC_SUBNET_1}
+      ${PUBLIC_SUBNET_2_AZ}:
+        id: ${PUBLIC_SUBNET_2}
+    private:
+      ${PRIVATE_SUBNET_1_AZ}:
+        id: ${PRIVATE_SUBNET_1}
+      ${PRIVATE_SUBNET_2_AZ}:
+        id: ${PRIVATE_SUBNET_2}
+cloudWatch:
+  clusterLogging:
+    enableTypes: ["*"]
+secretsEncryption:
+  keyARN: ${KMS_KEY_ARN}
+EOF
+  cat "${WORKDIR}/cluster-config.yaml"
+  eksctl create cluster -f "${WORKDIR}/cluster-config.yaml"
+}
+
+grant_cluster_admin() {
+  local principal="${CLUSTER_ADMIN_PRINCIPAL_ARN:-}"
+  [ -n "$principal" ] || return 0
+
+  log "Granting EKS cluster admin access to ${principal}"
+  if ! aws eks describe-access-entry --cluster-name "$CLUSTER" --region "$REGION" \
+    --principal-arn "$principal" > /dev/null 2>&1; then
+    aws eks create-access-entry --cluster-name "$CLUSTER" --region "$REGION" \
+      --principal-arn "$principal" > /dev/null
+  fi
+  aws eks associate-access-policy --cluster-name "$CLUSTER" --region "$REGION" \
+    --principal-arn "$principal" \
+    --policy-arn "arn:${PARTITION}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy" \
+    --access-scope type=cluster > /dev/null
+}
+
+prepare_namespace() {
+  download_asset coder-ce-storageclass.yaml
+  kubectl apply -f "${WORKDIR}/coder-ce-storageclass.yaml"
+  kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+}
+
+associate_server_role() {
+  local association_id
+  association_id="$(aws eks list-pod-identity-associations --cluster-name "$CLUSTER" --region "$REGION" \
+    --namespace "$NAMESPACE" --service-account "$RELEASE" \
+    --query 'associations[0].associationId' --output text)"
+  if [ -z "$association_id" ] || [ "$association_id" = "None" ]; then
+    log "Associating ${CODER_SERVER_ROLE_ARN} with ${NAMESPACE}/${RELEASE} (EKS Pod Identity)"
+    aws eks create-pod-identity-association --cluster-name "$CLUSTER" --region "$REGION" \
+      --namespace "$NAMESPACE" --service-account "$RELEASE" \
+      --role-arn "$CODER_SERVER_ROLE_ARN" > /dev/null
+  else
+    aws eks update-pod-identity-association --cluster-name "$CLUSTER" --region "$REGION" \
+      --association-id "$association_id" --role-arn "$CODER_SERVER_ROLE_ARN" > /dev/null
+  fi
+}
+
+# Create the passwordless coder_iam database role for coderd. CodeBuild runs
+# outside the VPC and cannot reach Aurora, so an in-cluster Job runs psql with
+# the RDS-managed master credential, which is removed again afterwards.
+bootstrap_database() {
+  local job="coder-db-bootstrap" i succeeded failed
+
+  log "Bootstrapping RDS IAM authentication for ${DB_IAM_USER}"
+  kubectl -n "$NAMESPACE" create secret generic "$job" \
+    --from-literal=PGHOST="$DB_HOST" \
+    --from-literal=PGPORT="$DB_PORT" \
+    --from-literal=PGDATABASE="$DB_NAME" \
+    --from-literal=PGUSER="$DB_MASTER_USERNAME" \
+    --from-literal=PGPASSWORD="$DB_MASTER_PASSWORD" \
+    --from-literal=PGSSLMODE=require \
+    --from-literal=IAM_USER="$DB_IAM_USER" \
+    --dry-run=client -o yaml | kubectl apply -f - > /dev/null
+
+  kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found --wait=true > /dev/null
+  kubectl apply -f - << EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${job}
+  namespace: ${NAMESPACE}
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: ${BOOTSTRAP_IMAGE}
+          envFrom:
+            - secretRef:
+                name: ${job}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              if [ "\$(psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = '\${IAM_USER}'")" != "1" ]; then
+                psql -v ON_ERROR_STOP=1 -c "CREATE ROLE \"\${IAM_USER}\" WITH LOGIN;"
+              fi
+              psql -v ON_ERROR_STOP=1 \\
+                -c "GRANT rds_iam TO \"\${IAM_USER}\";" \\
+                -c "GRANT \"\${PGUSER}\" TO \"\${IAM_USER}\";" \\
+                -c "GRANT ALL PRIVILEGES ON DATABASE \"\${PGDATABASE}\" TO \"\${IAM_USER}\";" \\
+                -c "GRANT ALL ON SCHEMA public TO \"\${IAM_USER}\";"
+              echo "RDS IAM bootstrap complete for \${IAM_USER}."
+EOF
+
+  succeeded=""
+  for ((i = 1; i <= 60; i++)); do
+    succeeded="$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.status.succeeded}')"
+    failed="$(kubectl -n "$NAMESPACE" get job "$job" -o jsonpath='{.status.failed}')"
+    [ "${succeeded:-0}" -ge 1 ] && break
+    [ "${failed:-0}" -gt 3 ] && break
+    sleep 10
+  done
+  kubectl -n "$NAMESPACE" logs "job/${job}" || true
+  kubectl -n "$NAMESPACE" delete secret "$job" --ignore-not-found > /dev/null
+  if [ "${succeeded:-0}" -lt 1 ]; then
+    echo "ERROR: the database bootstrap Job did not succeed." >&2
+    return 1
+  fi
+  kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found > /dev/null
+
+  kubectl -n "$NAMESPACE" create secret generic coder-db-url \
+    --from-literal=url="postgresql://${DB_IAM_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
+    --dry-run=client -o yaml | kubectl apply -f - > /dev/null
+}
+
+install_coder() {
+  local values="${WORKDIR}/coder-ce-helm-values.yaml"
+
+  download_asset coder-ce-helm-values.yaml
+  sed -i \
+    -e "s|CODER_CE_WILDCARD_ACCESS_URL|*.${CLOUDFRONT_DOMAIN}|g" \
+    -e "s|CODER_CE_ACCESS_URL|https://${CLOUDFRONT_DOMAIN}|g" \
+    -e "s|CODER_CE_AWS_REGION|${REGION}|g" \
+    -e "s|CODER_CE_CLUSTER_NAME|${CLUSTER}|g" \
+    "$values"
+
+  log "Installing Coder ${CODER_VERSION} with Helm"
+  helm repo add coder-v2 https://helm.coder.com/v2 --force-update > /dev/null
+  helm upgrade --install "$RELEASE" coder-v2/coder --namespace "$NAMESPACE" \
+    --version "$CODER_VERSION" --values "$values"
+
+  # Lock the NLB down to CloudFront before it is provisioned.
+  restrict_load_balancer
+
+  # Restart so a re-run picks up a recreated coder-db-url secret.
+  kubectl -n "$NAMESPACE" rollout restart "deployment/${RELEASE}" > /dev/null
+  kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE}" --timeout=15m
+}
+
+restrict_load_balancer() {
+  local prefix_list_id cidrs
+  prefix_list_id="$(aws ec2 describe-managed-prefix-lists --region "$REGION" \
+    --filters "Name=prefix-list-name,Values=${CLOUDFRONT_PREFIX_LIST_NAME}" \
+    --query 'PrefixLists[0].PrefixListId' --output text)"
+  if [ -z "$prefix_list_id" ] || [ "$prefix_list_id" = "None" ]; then
+    echo "ERROR: managed prefix list ${CLOUDFRONT_PREFIX_LIST_NAME} not found in ${REGION}." >&2
+    return 1
+  fi
+  cidrs="$(aws ec2 get-managed-prefix-list-entries --region "$REGION" \
+    --prefix-list-id "$prefix_list_id" --query 'Entries[].Cidr' --output json)"
+  log "Restricting the Coder load balancer to $(jq length <<< "$cidrs") CloudFront origin-facing ranges (${prefix_list_id})"
+  kubectl -n "$NAMESPACE" patch service "$RELEASE" --type merge \
+    -p "$(jq -cn --argjson c "$cidrs" '{spec: {loadBalancerSourceRanges: $c}}')" > /dev/null
+}
+
+# Create the first Owner account over a port-forward, before the deployment is
+# reachable through CloudFront, so nobody else can claim it.
+create_first_admin() {
+  local base="http://127.0.0.1:18080" status body
+
+  start_port_forward
+  status="$(curl -s -o /dev/null -w '%{http_code}' "${base}/api/v2/users/first")"
+  case "$status" in
+    200)
+      log "The first Coder user already exists; skipping admin creation."
+      ;;
+    404)
+      log "Creating the first Coder admin ${CODER_ADMIN_USERNAME} <${CODER_ADMIN_EMAIL}>"
+      body="$(jq -cn --arg e "$CODER_ADMIN_EMAIL" --arg u "$CODER_ADMIN_USERNAME" \
+        --arg p "$CODER_ADMIN_PASSWORD" \
+        '{email: $e, username: $u, name: "Coder Admin", password: $p, trial: false}')"
+      status="$(curl -s -o "${WORKDIR}/first-user.json" -w '%{http_code}' \
+        -X POST -H 'Content-Type: application/json' --data-binary "$body" \
+        "${base}/api/v2/users/first")"
+      if [ "$status" != "201" ]; then
+        echo "ERROR: creating the first user returned HTTP ${status}:" >&2
+        cat "${WORKDIR}/first-user.json" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "ERROR: GET /api/v2/users/first returned HTTP ${status}." >&2
+      return 1
+      ;;
+  esac
+  stop_port_forward
+}
+
+load_balancer_hostname() {
+  kubectl -n "$NAMESPACE" get service "$RELEASE" \
+    -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2> /dev/null
+}
+
+connect_cloudfront() {
+  local hostname="" i config etag current
+
+  for ((i = 1; i <= 40; i++)); do
+    hostname="$(load_balancer_hostname || true)"
+    [ -n "$hostname" ] && break
+    log "Waiting for the load balancer hostname (${i}/40)"
+    sleep 30
+  done
+  if [ -z "$hostname" ]; then
+    echo "ERROR: the Coder load balancer never got a hostname." >&2
+    kubectl -n "$NAMESPACE" describe service "$RELEASE" >&2 || true
+    return 1
+  fi
+  log "Load balancer: ${hostname}"
+
+  config="$(aws cloudfront get-distribution-config --id "$CLOUDFRONT_DISTRIBUTION_ID")"
+  current="$(jq -r '.DistributionConfig.Origins.Items[0].DomainName' <<< "$config")"
+  if [ "$current" = "$hostname" ]; then
+    log "CloudFront already points at the load balancer."
+  else
+    log "Pointing CloudFront ${CLOUDFRONT_DISTRIBUTION_ID} at ${hostname}"
+    etag="$(jq -r '.ETag' <<< "$config")"
+    jq --arg h "$hostname" '.DistributionConfig | .Origins.Items[0].DomainName = $h' \
+      <<< "$config" > "${WORKDIR}/distribution-config.json"
+    aws cloudfront update-distribution --id "$CLOUDFRONT_DISTRIBUTION_ID" \
+      --distribution-config "file://${WORKDIR}/distribution-config.json" \
+      --if-match "$etag" > /dev/null
+  fi
+  log "Waiting for CloudFront to finish deploying"
+  aws cloudfront wait distribution-deployed --id "$CLOUDFRONT_DISTRIBUTION_ID"
+}
+
+check_health() {
+  local url="https://${CLOUDFRONT_DOMAIN}/api/v2/buildinfo" i status=""
+  for ((i = 1; i <= 30; i++)); do
+    status="$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$url" || true)"
+    if [ "$status" = "200" ]; then
+      log "Coder is healthy at https://${CLOUDFRONT_DOMAIN}"
+      return 0
+    fi
+    log "Waiting for ${url} (HTTP ${status:-none}, ${i}/30)"
+    sleep 20
+  done
+  echo "ERROR: ${url} did not return HTTP 200." >&2
+  kubectl -n "$NAMESPACE" get pods -o wide >&2 || true
+  return 1
+}
+
+publish_parameters() {
+  aws ssm put-parameter --region "$REGION" --overwrite --type String \
+    --name "${SSM_PREFIX}/cluster-name" --value "$CLUSTER" > /dev/null
+  aws ssm put-parameter --region "$REGION" --overwrite --type String \
+    --name "${SSM_PREFIX}/region" --value "$REGION" > /dev/null
+  aws ssm put-parameter --region "$REGION" --overwrite --type String \
+    --name "${SSM_PREFIX}/coder-url" --value "https://${CLOUDFRONT_DOMAIN}" > /dev/null
+}
+
+deploy() {
+  require_env REGION CLUSTER KUBERNETES_VERSION CODER_VERSION STACK_NAME VPC_ID \
+    PUBLIC_SUBNET_1 PUBLIC_SUBNET_1_AZ PUBLIC_SUBNET_2 PUBLIC_SUBNET_2_AZ \
+    PRIVATE_SUBNET_1 PRIVATE_SUBNET_1_AZ PRIVATE_SUBNET_2 PRIVATE_SUBNET_2_AZ \
+    KMS_KEY_ARN CODER_SERVER_ROLE_ARN DB_HOST DB_PORT DB_NAME \
+    DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
+    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN ASSETS_BASE_URL
+
+  create_cluster
+  update_kubeconfig
+  grant_cluster_admin
+  prepare_namespace
+  associate_server_role
+  bootstrap_database
+  install_coder
+  create_first_admin
+  connect_cloudfront
+  check_health
+  publish_parameters
+}
+
+# --- Teardown ---------------------------------------------------------------
+
+load_balancers_in_vpc() {
+  aws elbv2 describe-load-balancers --region "$REGION" \
+    --query "length(LoadBalancers[?VpcId=='${VPC_ID}'])" --output text
+}
+
+remove_kubernetes_resources() {
+  local ns name i
+
+  update_kubeconfig
+  if helm status "$RELEASE" --namespace "$NAMESPACE" > /dev/null 2>&1; then
+    log "Uninstalling Coder"
+    helm uninstall "$RELEASE" --namespace "$NAMESPACE" --wait --timeout 10m || warn "helm uninstall failed"
+  fi
+
+  log "Deleting LoadBalancer services"
+  kubectl get services --all-namespaces -o json |
+    jq -r '.items[] | select(.spec.type == "LoadBalancer") | "\(.metadata.namespace) \(.metadata.name)"' |
+    while read -r ns name; do
+      kubectl -n "$ns" delete service "$name" --wait=false || true
+    done
+
+  log "Deleting the ${NAMESPACE} namespace (workspaces and their volumes)"
+  kubectl delete namespace "$NAMESPACE" --ignore-not-found --timeout=15m || warn "namespace deletion timed out"
+  kubectl delete pvc --all --all-namespaces --wait=false || true
+
+  for ((i = 1; i <= 30; i++)); do
+    [ "$(kubectl get pv -o name | wc -l)" -eq 0 ] && break
+    log "Waiting for persistent volumes to be released (${i}/30)"
+    sleep 20
+  done
+  [ "$(kubectl get pv -o name | wc -l)" -eq 0 ] || warn "some persistent volumes remain; their EBS volumes may need manual cleanup"
+
+  for ((i = 1; i <= 45; i++)); do
+    [ "$(load_balancers_in_vpc)" = "0" ] && return 0
+    log "Waiting for load balancers in ${VPC_ID} to be deleted (${i}/45)"
+    sleep 20
+  done
+  warn "load balancers still exist in ${VPC_ID}"
+}
+
+# Delete security groups and detached ENIs that EKS Auto Mode left in the
+# stack's VPC, so CloudFormation can delete the VPC afterwards.
+remove_leftover_network_resources() {
+  local sg sgs eni preserved=" ${PRESERVED_SECURITY_GROUP_IDS:-} " permissions
+
+  sgs="$(aws ec2 describe-security-groups --region "$REGION" \
+    --filters "Name=vpc-id,Values=${VPC_ID}" \
+    --query "SecurityGroups[?GroupName!='default'].GroupId" --output text)"
+  for sg in $sgs; do
+    [[ "$preserved" == *" ${sg} "* ]] && continue
+    # Revoke rules first: security groups that reference each other cannot be
+    # deleted until those references are gone.
+    permissions="$(aws ec2 describe-security-groups --region "$REGION" --group-ids "$sg" \
+      --query 'SecurityGroups[0].IpPermissions' --output json)"
+    if [ "$permissions" != "[]" ]; then
+      aws ec2 revoke-security-group-ingress --region "$REGION" --group-id "$sg" \
+        --ip-permissions "$permissions" > /dev/null || true
+    fi
+    permissions="$(aws ec2 describe-security-groups --region "$REGION" --group-ids "$sg" \
+      --query 'SecurityGroups[0].IpPermissionsEgress' --output json)"
+    if [ "$permissions" != "[]" ]; then
+      aws ec2 revoke-security-group-egress --region "$REGION" --group-id "$sg" \
+        --ip-permissions "$permissions" > /dev/null || true
+    fi
+  done
+
+  for eni in $(aws ec2 describe-network-interfaces --region "$REGION" \
+    --filters "Name=vpc-id,Values=${VPC_ID}" "Name=status,Values=available" \
+    --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do
+    log "Deleting detached network interface ${eni}"
+    aws ec2 delete-network-interface --region "$REGION" --network-interface-id "$eni" || true
+  done
+
+  for sg in $sgs; do
+    [[ "$preserved" == *" ${sg} "* ]] && continue
+    log "Deleting leftover security group ${sg}"
+    retry 10 30 aws ec2 delete-security-group --region "$REGION" --group-id "$sg" ||
+      warn "could not delete security group ${sg}"
+  done
+}
+
+teardown() {
+  require_env REGION CLUSTER VPC_ID
+
+  if cluster_exists; then
+    remove_kubernetes_resources
+    log "Deleting EKS cluster ${CLUSTER}"
+    eksctl delete cluster --name "$CLUSTER" --region "$REGION" --wait
+  else
+    log "EKS cluster ${CLUSTER} does not exist; nothing to delete in EKS."
+  fi
+
+  remove_leftover_network_resources
+  aws ssm delete-parameters --region "$REGION" \
+    --names "${SSM_PREFIX}/cluster-name" "${SSM_PREFIX}/region" "${SSM_PREFIX}/coder-url" > /dev/null || true
+}
+
+# --- Main -------------------------------------------------------------------
+
+case "$ACTION" in
+  deploy | teardown) ;;
+  *)
+    echo "Usage: $0 deploy|teardown" >&2
+    exit 2
+    ;;
+esac
+
+trap on_exit EXIT
+"$ACTION"

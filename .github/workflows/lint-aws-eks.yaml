@@ -1,0 +1,45 @@
+name: lint-aws-eks
+
+on:
+  pull_request:
+    paths:
+      - "aws-eks/**"
+      - ".github/workflows/aws/**"
+      - ".github/workflows/lint-aws-eks.yaml"
+
+permissions: {}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    name: lint-aws-eks
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Lint CloudFormation templates
+        run: |
+          pip install --user "cfn-lint==1.*"
+          cfn-lint --non-zero-exit-code error -- \
+            aws-eks/coder-ce-cloudformation.yaml \
+            aws-eks/seller/marketplace-notifications.yaml \
+            aws-eks/codebuild-image/codebuild-image-pipeline.yaml
+
+      - name: Lint shell scripts
+        run: shellcheck --severity=warning .github/workflows/aws/*.sh aws-eks/*.sh
+
+      - name: Render Helm values
+        run: |
+          # Render with the chart version the template installs by default.
+          version="$(awk '/^  CoderVersion:/{p=1;next} p&&/^    Default:/{gsub(/[^0-9.]/,"",$2);print $2;exit}' aws-eks/coder-ce-cloudformation.yaml)"
+          helm repo add coder-v2 https://helm.coder.com/v2
+          helm template coder coder-v2/coder --version "${version}" --namespace coder \
+            --values aws-eks/coder-ce-helm-values.yaml > /dev/null
+
+      - name: Dry-run S3 sync
+        run: DRY_RUN=1 ./.github/workflows/aws/sync_ce_assets.sh

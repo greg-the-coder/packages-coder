@@ -1,0 +1,37 @@
+version: 0.2
+
+# Builds aws-eks/codebuild-image/Dockerfile and pushes it to ECR Public as
+# ${IMAGE_REPO_NAME}:${IMAGE_VERSION}, where IMAGE_VERSION is a Coder version
+# (coder-ce-cloudformation.yaml runs <repository>:<CoderVersion>). Tags are
+# immutable: the build fails rather than overwrite an existing version, and it
+# never writes "latest", which other projects consume.
+env:
+  shell: bash
+  variables:
+    ECR_PUBLIC_ALIAS: ""
+    IMAGE_REPO_NAME: "coder-codebuild"
+    IMAGE_VERSION: ""
+
+phases:
+  pre_build:
+    commands:
+      - set -euo pipefail
+      - '[ -n "${ECR_PUBLIC_ALIAS}" ] && [ -n "${IMAGE_VERSION}" ] || { echo "ECR_PUBLIC_ALIAS and IMAGE_VERSION are required"; exit 1; }'
+      - '[[ "${IMAGE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "IMAGE_VERSION must be a Coder version such as 2.39.6, not ${IMAGE_VERSION}"; exit 1; }'
+      - IMAGE_URI="public.ecr.aws/${ECR_PUBLIC_ALIAS}/${IMAGE_REPO_NAME}"
+      - |
+        if aws ecr-public describe-images --region us-east-1 --repository-name "${IMAGE_REPO_NAME}" \
+            --image-ids imageTag="${IMAGE_VERSION}" > /dev/null 2>&1; then
+          echo "ERROR: ${IMAGE_URI}:${IMAGE_VERSION} already exists. Tags are immutable; it is not overwritten."
+          exit 1
+        fi
+      - aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws
+
+  build:
+    commands:
+      - docker build --build-arg CODER_VERSION="${IMAGE_VERSION}" -t "${IMAGE_URI}:${IMAGE_VERSION}" -f codebuild-image/Dockerfile codebuild-image/
+
+  post_build:
+    commands:
+      - docker push "${IMAGE_URI}:${IMAGE_VERSION}"
+      - echo "Pushed ${IMAGE_URI}:${IMAGE_VERSION}"

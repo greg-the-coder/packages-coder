@@ -1,0 +1,79 @@
+# Helm values for Coder Community Edition on Amazon EKS (AWS Marketplace).
+# Chart defaults: https://github.com/coder/coder/blob/main/helm/coder/values.yaml
+#
+# coder-ce-deploy.sh replaces these placeholders before installing:
+#   CODER_CE_ACCESS_URL           https://<CloudFront domain>
+#   CODER_CE_WILDCARD_ACCESS_URL  *.<CloudFront domain>
+#   CODER_CE_AWS_REGION           stack Region (used to sign RDS IAM auth tokens)
+#   CODER_CE_CLUSTER_NAME         EKS cluster name (load balancer tags)
+
+coder:
+  env:
+    - name: CODER_ACCESS_URL
+      value: "CODER_CE_ACCESS_URL"
+    - name: CODER_WILDCARD_ACCESS_URL
+      value: "CODER_CE_WILDCARD_ACCESS_URL"
+    # Passwordless database access: coderd authenticates as the coder_iam role
+    # with short-lived RDS IAM auth tokens obtained through EKS Pod Identity.
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom:
+        secretKeyRef:
+          key: url
+          name: coder-db-url
+    - name: CODER_PG_AUTH
+      value: "awsiamrds"
+    - name: AWS_REGION
+      value: "CODER_CE_AWS_REGION"
+    - name: CODER_DISABLE_PASSWORD_AUTH
+      value: "false"
+    - name: CODER_SWAGGER_ENABLE
+      value: "false"
+    - name: CODER_REDIRECT_TO_ACCESS_URL
+      value: "false"
+    - name: CODER_TLS_ENABLE
+      value: "false"
+    - name: CODER_PROVISIONER_DAEMONS
+      value: "3"
+    - name: CODER_LOG_FILTER
+      value: "false"
+    - name: CODER_DERP_SERVER_ENABLE
+      value: "true"
+    - name: CODER_TELEMETRY_INSTALL_SOURCE
+      value: "aws_marketplace"
+
+  image:
+    # AWS Marketplace copy of ghcr.io/coder/coder. The tag defaults to the
+    # chart's appVersion, which matches the CoderVersion stack parameter.
+    repo: "709825985650.dkr.ecr.us-east-1.amazonaws.com/coder/coder-mktplc-ce"
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1
+
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 4096Mi
+    requests:
+      cpu: 2000m
+      memory: 4096Mi
+
+  service:
+    enable: true
+    type: LoadBalancer
+    # EKS Auto Mode load balancing. coder-ce-deploy.sh also sets
+    # spec.loadBalancerSourceRanges to the CloudFront origin-facing ranges so
+    # the NLB only accepts traffic from CloudFront.
+    loadBalancerClass: eks.amazonaws.com/nlb
+    sessionAffinity: None
+    externalTrafficPolicy: Local
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "deregistration_delay.timeout_seconds=60"
+      service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=CODER_CE_CLUSTER_NAME-coder-nlb,coder:edition=community"
+
+  serviceAccount:
+    # Lets Coder manage workspace pods and PVCs in its namespace, for the
+    # Kubernetes starter template.
+    workspacePerms: true
+    enableDeployments: true
