@@ -14,6 +14,11 @@ Metadata:
           - CoderAdminEmail
           - CoderAdminUsername
       - Label:
+          default: Coder Agents (Amazon Bedrock)
+        Parameters:
+          - EnableBedrockAnthropic
+          - EnableBedrockOpenAI
+      - Label:
           default: Amazon EKS
         Parameters:
           - EKSClusterName
@@ -38,6 +43,10 @@ Metadata:
         default: Admin email
       CoderAdminUsername:
         default: Admin username
+      EnableBedrockAnthropic:
+        default: Enable AWS Bedrock / Anthropic
+      EnableBedrockOpenAI:
+        default: Enable AWS Bedrock / OpenAI
       EKSClusterName:
         default: EKS cluster name
       KubernetesVersion:
@@ -78,6 +87,24 @@ Parameters:
     AllowedPattern: '^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$'
     MaxLength: 32
     ConstraintDescription: Letters, numbers, and single hyphens between them; up to 32 characters.
+
+  EnableBedrockAnthropic:
+    Description: >-
+      Add an "AWS Bedrock (Anthropic)" provider to Coder Agents with Claude
+      Sonnet 5.5 (default model) and Claude Haiku 5.5, and let coderd invoke
+      them. Billed to this AWS account through Amazon Bedrock.
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+
+  EnableBedrockOpenAI:
+    Description: >-
+      Add an "AWS Bedrock (OpenAI)" provider to Coder Agents with GPT-6.2 Sol
+      and GPT-6 Luna, and let coderd invoke them. Billed to this AWS account
+      through Amazon Bedrock.
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
 
   EKSClusterName:
     Description: Name of the EKS cluster. Also used as the prefix for other resource names.
@@ -139,6 +166,10 @@ Parameters:
     Default: 3600
     MinValue: 1800
     MaxValue: 7200
+
+Conditions:
+  BedrockAnthropicEnabled: !Equals [!Ref EnableBedrockAnthropic, "true"]
+  BedrockOpenAIEnabled: !Equals [!Ref EnableBedrockOpenAI, "true"]
 
 Resources:
   ################## Logging #################
@@ -455,8 +486,9 @@ Resources:
         - Key: coder:stack
           Value: !Ref AWS::StackName
 
-  # Assumed by the coderd pod through EKS Pod Identity. Its only permission is
-  # connecting to this stack's Aurora cluster as the coder_iam database role.
+  # Assumed by the coderd pod through EKS Pod Identity. It connects to this
+  # stack's Aurora cluster as the coder_iam database role and, when enabled,
+  # invokes the Coder Agents models on Amazon Bedrock.
   CoderServerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -485,6 +517,81 @@ Resources:
                 Effect: Allow
                 Action: rds-db:connect
                 Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${CoderAuroraCluster.DBClusterResourceId}/coder_iam'
+        # Coder Agents: Claude through the bedrock-runtime InvokeModel API,
+        # using the US cross-Region inference profiles in us-east-1. Each
+        # profile routes to the foundation model in several US Regions.
+        - !If
+          - BedrockAnthropicEnabled
+          - PolicyName: coder-ce-bedrock-anthropic
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: InvokeClaudeInferenceProfiles
+                  Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:bedrock:us-east-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5'
+                    - !Sub 'arn:${AWS::Partition}:bedrock:us-east-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-5-5'
+                - Sid: InvokeClaudeThroughInferenceProfiles
+                  Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5'
+                    - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-5-5'
+                  Condition:
+                    StringLike:
+                      bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:us-east-1:${AWS::AccountId}:inference-profile/us.anthropic.claude-*'
+                # Bedrock subscribes the account to a third-party model on its
+                # first invocation. Limited to these models' Marketplace products.
+                - Sid: SubscribeClaudeModels
+                  Effect: Allow
+                  Action: aws-marketplace:Subscribe
+                  Resource: '*'
+                  Condition:
+                    ForAnyValue:StringEquals:
+                      aws-marketplace:ProductId:
+                        - prod-pjfguoisodbd6 # Claude Sonnet 5.5
+                        - prod-6cyn7tgqazjhu # Claude Haiku 5.5
+                - Sid: ViewModelSubscriptions
+                  Effect: Allow
+                  Action: aws-marketplace:ViewSubscriptions
+                  Resource: '*'
+          - !Ref AWS::NoValue
+        # Coder Agents: OpenAI GPT models through the bedrock-mantle Responses
+        # API in us-east-1, signed with this role (no Bedrock API key).
+        - !If
+          - BedrockOpenAIEnabled
+          - PolicyName: coder-ce-bedrock-openai
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: InvokeOpenAIModels
+                  Effect: Allow
+                  Action: bedrock-mantle:CreateInference
+                  Resource: !Sub 'arn:${AWS::Partition}:bedrock-mantle:us-east-1:${AWS::AccountId}:project/*'
+                  Condition:
+                    StringEquals:
+                      bedrock-mantle:Model:
+                        - openai.gpt-6.2-sol
+                        - openai.gpt-6-luna
+                - Sid: SubscribeOpenAIModels
+                  Effect: Allow
+                  Action: aws-marketplace:Subscribe
+                  Resource: '*'
+                  Condition:
+                    ForAnyValue:StringEquals:
+                      aws-marketplace:ProductId:
+                        - prod-vznp63pbdpexe # GPT-6.2 Sol
+                        - prod-fiwlckcpwkwli # GPT-6 Luna
+                - Sid: ViewModelSubscriptions
+                  Effect: Allow
+                  Action: aws-marketplace:ViewSubscriptions
+                  Resource: '*'
+          - !Ref AWS::NoValue
       Tags:
         - Key: coder:edition
           Value: community
@@ -855,6 +962,10 @@ Resources:
             Value: !Ref KubernetesVersion
           - Name: CODER_VERSION
             Value: !Ref CoderVersion
+          - Name: ENABLE_BEDROCK_ANTHROPIC
+            Value: !Ref EnableBedrockAnthropic
+          - Name: ENABLE_BEDROCK_OPENAI
+            Value: !Ref EnableBedrockOpenAI
           - Name: CLUSTER_ADMIN_PRINCIPAL_ARN
             Value: !Ref ClusterAdminPrincipalArn
           - Name: KMS_KEY_ARN
@@ -1071,8 +1182,11 @@ Resources:
       ProjectName: !Ref CoderDeployProject
       WaitHandleUrl: !Ref CoderDeployWaitHandle
       # A stack update that changes the Coder version re-runs the deployment
-      # job, which upgrades Coder with Helm.
+      # job, which upgrades Coder with Helm. So does changing which Coder
+      # Agents providers are enabled.
       CoderVersion: !Ref CoderVersion
+      EnableBedrockAnthropic: !Ref EnableBedrockAnthropic
+      EnableBedrockOpenAI: !Ref EnableBedrockOpenAI
 
   CoderDeployWaitHandle:
     Type: AWS::CloudFormation::WaitConditionHandle

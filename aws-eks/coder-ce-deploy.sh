@@ -7,7 +7,8 @@
 # below. Both actions are idempotent and safe to re-run.
 #
 #   coder-ce-deploy.sh deploy     Create the EKS Auto Mode cluster, install
-#                                 Coder, create the first admin, point
+#                                 Coder, create the first admin, configure
+#                                 the Coder Agents Bedrock providers, point
 #                                 CloudFront at the NLB, and signal the
 #                                 stack's wait condition.
 #   coder-ce-deploy.sh teardown   Remove everything created outside
@@ -22,7 +23,7 @@
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
 #   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
 #   CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN, ASSETS_BASE_URL,
-#   PRESERVED_SECURITY_GROUP_IDS
+#   PRESERVED_SECURITY_GROUP_IDS, ENABLE_BEDROCK_ANTHROPIC, ENABLE_BEDROCK_OPENAI
 #   (* injected from Secrets Manager)
 # Set by the trigger function per request:
 #   deploy:   WAIT_HANDLE_URL
@@ -46,6 +47,15 @@ DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
 BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+# Coder Agents models run in Amazon Bedrock in us-east-1: Claude through the
+# bedrock-runtime US cross-Region inference profiles, and the OpenAI GPT
+# models through bedrock-mantle, which serves them only in us-east-1. The
+# model IDs must match CoderServerRole's Bedrock policies.
+BEDROCK_REGION="us-east-1"
+ANTHROPIC_PROVIDER="aws-bedrock-anthropic"
+OPENAI_PROVIDER="aws-bedrock-openai"
+CODER_API="http://127.0.0.1:18080"
+CODER_SESSION_TOKEN=""
 WORKDIR="$(mktemp -d)"
 PORT_FORWARD_PID=""
 
@@ -420,6 +430,123 @@ create_first_admin() {
   stop_port_forward
 }
 
+# --- Coder Agents (Amazon Bedrock) ------------------------------------------
+
+# coder_api <method> <path> [body]: call the Coder API over the port-forward
+# as the first admin and print the response body. Fails on non-2xx.
+coder_api() {
+  local method="$1" path="$2" body="${3:-}" status out="${WORKDIR}/coder-api.json"
+  local args=(-s -o "$out" -w '%{http_code}' -X "$method" -H "Coder-Session-Token: ${CODER_SESSION_TOKEN}")
+  [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  status="$(curl "${args[@]}" "${CODER_API}${path}")"
+  if [ "${status:0:1}" != "2" ]; then
+    echo "ERROR: ${method} ${path} returned HTTP ${status}:" >&2
+    cat "$out" >&2
+    return 1
+  fi
+  cat "$out"
+}
+
+# upsert_ai_provider <name> <enabled> <create request JSON>: create the
+# provider, or update it when it exists, and print its ID. A disabled provider
+# that doesn't exist is not created.
+upsert_ai_provider() {
+  local name="$1" enabled="$2" request="$3" id
+  # Runs in a command substitution, where set -e doesn't apply: check each
+  # call, and keep log output off stdout.
+  id="$(coder_api GET /api/v2/ai/providers | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')" || return 1
+  if [ -z "$id" ]; then
+    [ "$enabled" = "true" ] || return 0
+    log "Creating the ${name} Coder Agents provider" >&2
+    id="$(coder_api POST /api/v2/ai/providers "$request" | jq -r '.id')" || return 1
+  else
+    log "Updating the ${name} Coder Agents provider (enabled=${enabled})" >&2
+    coder_api PATCH "/api/v2/ai/providers/${id}" \
+      "$(jq -c '{display_name, icon, enabled, base_url, settings}' <<< "$request")" > /dev/null || return 1
+  fi
+  echo "$id"
+}
+
+# upsert_chat_model <org ID> <provider ID> <model> <display name>
+#   <context limit> <model config JSON> <default when created: true|false>
+upsert_chat_model() {
+  local org="$1" provider="$2" model="$3" name="$4" context="$5" config="$6" default="$7"
+  local path="/api/v2/organizations/${org}/chats/models" id request
+  id="$(coder_api GET "$path" | jq -r --arg p "$provider" --arg m "$model" \
+    '.models[] | select(.ai_provider_id == $p and .model == $m) | .id')"
+  request="$(jq -cn --arg p "$provider" --arg m "$model" --arg n "$name" \
+    --argjson c "$context" --argjson cfg "$config" \
+    '{ai_provider_id: $p, model: $m, display_name: $n, enabled: true, context_limit: $c, model_config: $cfg}')"
+  if [ -z "$id" ]; then
+    log "Adding the ${name} model"
+    coder_api POST "$path" "$(jq -c --argjson d "$default" '. + {is_default: $d}' <<< "$request")" > /dev/null
+  else
+    log "Updating the ${name} model"
+    coder_api PATCH "${path}/${id}" "$request" > /dev/null
+  fi
+}
+
+# Add the Amazon Bedrock providers and models that the stack parameters
+# enable, and disable the ones they turn off. coderd signs Bedrock requests
+# with CoderServerRole through EKS Pod Identity, so no AWS keys are stored in
+# Coder.
+configure_coder_agents() {
+  local anthropic="${ENABLE_BEDROCK_ANTHROPIC:-false}" openai="${ENABLE_BEDROCK_OPENAI:-false}"
+  local status org provider settings
+
+  start_port_forward
+  status="$(curl -s -o "${WORKDIR}/login.json" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' \
+    --data-binary "$(jq -cn --arg e "$CODER_ADMIN_EMAIL" --arg p "$CODER_ADMIN_PASSWORD" '{email: $e, password: $p}')" \
+    "${CODER_API}/api/v2/users/login")"
+  if [ "$status" != "201" ]; then
+    # The first admin's password was changed after the first deployment.
+    warn "could not sign in as ${CODER_ADMIN_EMAIL} (HTTP ${status}); skipping Coder Agents provider configuration. Configure the Amazon Bedrock providers in Coder instead."
+    stop_port_forward
+    return 0
+  fi
+  CODER_SESSION_TOKEN="$(jq -r '.session_token' "${WORKDIR}/login.json")"
+  rm -f "${WORKDIR}/login.json"
+  org="$(coder_api GET /api/v2/organizations | jq -r '.[] | select(.is_default) | .id')"
+  [ -n "$org" ] || { echo "ERROR: no default Coder organization found." >&2; return 1; }
+
+  settings="$(jq -cn --arg r "$BEDROCK_REGION" \
+    '{_type: "bedrock", _version: 1, protocol: "invoke-model", region: $r,
+      model: "us.anthropic.claude-sonnet-5-5", small_fast_model: "us.anthropic.claude-haiku-5-5"}')"
+  provider="$(upsert_ai_provider "$ANTHROPIC_PROVIDER" "$anthropic" "$(jq -cn \
+    --arg n "$ANTHROPIC_PROVIDER" --arg u "https://bedrock-runtime.${BEDROCK_REGION}.amazonaws.com" \
+    --argjson e "$anthropic" --argjson s "$settings" \
+    '{type: "bedrock", name: $n, display_name: "AWS Bedrock (Anthropic)", icon: "/icon/anthropic.svg",
+      enabled: $e, base_url: $u, settings: $s}')")"
+  if [ "$anthropic" = "true" ]; then
+    upsert_chat_model "$org" "$provider" us.anthropic.claude-sonnet-5-5 "Claude Sonnet 5.5" \
+      1000000 '{"max_output_tokens": 128000}' true
+    upsert_chat_model "$org" "$provider" us.anthropic.claude-haiku-5-5 "Claude Haiku 5.5" \
+      1000000 '{"max_output_tokens": 128000}' false
+  fi
+
+  # The mantle protocol forwards the model chosen per request, so it needs
+  # no model settings; coderd sends "openai." models to the Responses API.
+  settings="$(jq -cn --arg r "$BEDROCK_REGION" '{_type: "bedrock", _version: 1, protocol: "mantle", region: $r}')"
+  provider="$(upsert_ai_provider "$OPENAI_PROVIDER" "$openai" "$(jq -cn \
+    --arg n "$OPENAI_PROVIDER" --arg u "https://bedrock-mantle.${BEDROCK_REGION}.api.aws" \
+    --argjson e "$openai" --argjson s "$settings" \
+    '{type: "bedrock", name: $n, display_name: "AWS Bedrock (OpenAI)", icon: "/icon/openai.svg",
+      enabled: $e, base_url: $u, settings: $s}')")"
+  if [ "$openai" = "true" ]; then
+    # Without Claude, GPT-6.2 Sol becomes the default model.
+    upsert_chat_model "$org" "$provider" openai.gpt-6.2-sol "GPT-6.2 Sol" \
+      1050000 '{"max_output_tokens": 128000, "openai_config": {"reasoning_model": true}}' \
+      "$([ "$anthropic" = "true" ] && echo false || echo true)"
+    upsert_chat_model "$org" "$provider" openai.gpt-6-luna "GPT-6 Luna" \
+      1050000 '{"max_output_tokens": 128000, "openai_config": {"reasoning_model": true}}' false
+  fi
+
+  coder_api POST /api/v2/users/logout '{}' > /dev/null || true
+  CODER_SESSION_TOKEN=""
+  stop_port_forward
+}
+
 load_balancer_hostname() {
   kubectl -n "$NAMESPACE" get service "$RELEASE" \
     -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2> /dev/null
@@ -499,6 +626,7 @@ deploy() {
   bootstrap_database
   install_coder
   create_first_admin
+  configure_coder_agents
   connect_cloudfront
   check_health
   publish_parameters
