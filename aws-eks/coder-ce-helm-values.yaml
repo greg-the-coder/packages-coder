@@ -1,121 +1,52 @@
-# The Coder Helm values and defaults can be found here
-# https://github.com/coder/coder/blob/main/helm/coder/values.yaml
+# Helm values for Coder Community Edition on Amazon EKS (AWS Marketplace).
+# Chart defaults: https://github.com/coder/coder/blob/main/helm/coder/values.yaml
+#
+# coder-ce-deploy.sh replaces these placeholders before installing:
+#   CODER_CE_ACCESS_URL           https://<CloudFront domain>
+#   CODER_CE_WILDCARD_ACCESS_URL  *.<CloudFront domain>
+#   CODER_CE_AWS_REGION           stack Region (used to sign RDS IAM auth tokens)
+#   CODER_CE_CLUSTER_NAME         EKS cluster name (load balancer tags)
 
 coder:
-  # coder.env -- The environment variables to set for Coder. These can be used
-  # to configure all aspects of `coder server`. Please see `coder server --help`
-  # for information about what environment variables can be set.
   env:
-  - name: CODER_ACCESS_URL
-    value: "https://coder.example.com/"
-  - name: CODER_WILDCARD_ACCESS_URL
-    value: "*.coder.example.com"
-#  - name: CODER_HTTP_ADDRESS
-#    value: "127.0.0.1:80"
-#  - name: CODER_TLS_ADDRESS
-#    value: "0.0.0.0:443"
-  - name: CODER_PG_CONNECTION_URL
-    valueFrom:
-      secretKeyRef:
-        key: url
-        name: coder-db-url
-  - name: CODER_DISABLE_PASSWORD_AUTH
-    value: "false"      
-  - name: CODER_SWAGGER_ENABLE
-    value: "true"
-  - name: CODER_REDIRECT_TO_ACCESS_URL
-    value: "false"
-  - name: CODER_TLS_ENABLE
-    value: "false"
-  - name: CODER_TELEMETRY_INSTALL_SOURCE
-    value: "aws_marketplace"
-  
-  # OIDC/SSO configuration
-#  - name: CODER_OIDC_ISSUER_URL
-#    value: https://cognito-idp.us-east-2.amazonaws.com/us-east-2_lsXthgPxX
-#  - name: CODER_OIDC_EMAIL_DOMAIN
-#    value: coder.com,gmail.com
-#  - name: CODER_OIDC_CLIENT_ID
-#    valueFrom:
-#      secretKeyRef:
-#        key: client-id
-#        name: aws-cognito-id
-#  - name: CODER_OIDC_CLIENT_SECRET
-#    valueFrom:
-#      secretKeyRef:
-#        key: client-secret
-#        name: aws-cognito-secret
-#  - name: CODER_OIDC_SCOPES
-#    value: openid,profile,email
-#  - name: CODER_OIDC_SIGN_IN_TEXT
-#    value: AWS Cognito
-#  - name: CODER_OIDC_ICON_URL
-#    value: /icon/aws.png
+    - name: CODER_ACCESS_URL
+      value: "CODER_CE_ACCESS_URL"
+    - name: CODER_WILDCARD_ACCESS_URL
+      value: "CODER_CE_WILDCARD_ACCESS_URL"
+    # Passwordless database access: coderd authenticates as the coder_iam role
+    # with short-lived RDS IAM auth tokens obtained through EKS Pod Identity.
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom:
+        secretKeyRef:
+          key: url
+          name: coder-db-url
+    - name: CODER_PG_AUTH
+      value: "awsiamrds"
+    - name: AWS_REGION
+      value: "CODER_CE_AWS_REGION"
+    - name: CODER_DISABLE_PASSWORD_AUTH
+      value: "false"
+    - name: CODER_SWAGGER_ENABLE
+      value: "false"
+    - name: CODER_REDIRECT_TO_ACCESS_URL
+      value: "false"
+    - name: CODER_TLS_ENABLE
+      value: "false"
+    - name: CODER_PROVISIONER_DAEMONS
+      value: "3"
+    - name: CODER_LOG_FILTER
+      value: "false"
+    - name: CODER_DERP_SERVER_ENABLE
+      value: "true"
+    - name: CODER_TELEMETRY_INSTALL_SOURCE
+      value: "aws_marketplace"
 
-  # External Authentication - Github
-  #- name: CODER_EXTERNAL_AUTH_0_ID
-  #  value: primary-github
-  #- name: CODER_EXTERNAL_AUTH_0_TYPE
-  #  value: github
-  #- name: CODER_EXTERNAL_AUTH_0_CLIENT_ID
-  #  value: 
-  #- name: CODER_EXTERNAL_AUTH_0_CLIENT_SECRET
-  #  value: 
-  
-  # External Authentication - Jfrog
-  #- name: CODER_EXTERNAL_AUTH_1_ID
-  #  value: jfrog
-  #- name: CODER_EXTERNAL_AUTH_1_TYPE
-  #  value: jfrog
-  #- name: CODER_EXTERNAL_AUTH_1_DISPLAY_NAME
-  #  value: JFrog Artifactory
-  #- name: CODER_EXTERNAL_AUTH_1_DISPLAY_ICON
-  #  value: /icon/jfrog.svg
-  #- name: CODER_EXTERNAL_AUTH_1_CLIENT_ID
-  #  value: 
-  #- name: CODER_EXTERNAL_AUTH_1_CLIENT_SECRET
-  #  value: 
-  #- name: CODER_EXTERNAL_AUTH_1_AUTH_URL
-  #  value: https://coderintegration.jfrog.io/ui/authorization
-  #- name: CODER_EXTERNAL_AUTH_1_TOKEN_URL
-  #  value: 
-  #- name: CODER_EXTERNAL_AUTH_1_SCOPES
-  #  value: applied-permissions/user
-  
-  # Internal Provisioner
-  - name: CODER_PROVISIONER_DAEMONS
-    value: "3"
-  - name: CODER_LOG_FILTER
-    value: "false"
-  - name: CODER_DERP_SERVER_ENABLE
-    value: "true"
-
-  # Telemetery and prometheus metric config
-  #- name: CODER_TELEMETRY_ENABLE
-  #  value: "true"
-  #- name: CODER_PROMETHEUS_ADDRESS
-  #  value: 0.0.0.0:2112
-  #- name: CODER_PROMETHEUS_ENABLE
-  #  value: "true"
-  #- name: CODER_PROMETHEUS_COLLECT_AGENT_STATS
-  #  value: "true"
-
-  # Enable metric scraping
-  #podAnnotations:
-  #  prometheus.io/port: "2112"
-  #  prometheus.io/scrape: "true"
-
-  # coder.image -- The image to use for Coder.
   image:
-    # AWS Marketplace Community Edition Repo
+    # AWS Marketplace copy of ghcr.io/coder/coder. The tag defaults to the
+    # chart's appVersion, which matches the CoderVersion stack parameter.
     repo: "709825985650.dkr.ecr.us-east-1.amazonaws.com/coder/coder-mktplc-ce"
-    # coder.image.tag -- The tag of the image, defaults to {{.Chart.AppVersion}}
-    # if not set.
-    # coder.image.pullPolicy -- The pull policy to use for the image. See:
-    # https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy
     pullPolicy: IfNotPresent
-  
-  # Enable HA for Coderd
+
   replicaCount: 1
 
   resources:
@@ -125,60 +56,24 @@ coder:
     requests:
       cpu: 2000m
       memory: 4096Mi
- 
-  # Additional pod labels
-  #podLabels:
-  #  app: coder
 
-  # Pod Topology Spread Constraints
-  #topologySpreadConstraints:
-  #- maxSkew: 1
-  #  topologyKey: kubernetes.io/hostname
-  #  whenUnsatisfiable: ScheduleAnyway
-  #  labelSelector:
-  #    matchLabels:
-  #      app: coder
- 
-  # Service object to expose for Coder
   service:
     enable: true
     type: LoadBalancer
+    # EKS Auto Mode load balancing. coder-ce-deploy.sh also sets
+    # spec.loadBalancerSourceRanges to the CloudFront origin-facing ranges so
+    # the NLB only accepts traffic from CloudFront.
+    loadBalancerClass: eks.amazonaws.com/nlb
     sessionAffinity: None
     externalTrafficPolicy: Local
-    annotations:   
-      service.beta.kubernetes.io/aws-load-balancer-type: nlb
-      service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Environment=demo,Name=coder-cntrlpln-nlb"
-      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "deregistration_delay.timeout_seconds=60"
-      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip   
+    annotations:
       service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
-  
-  # Service account configuration - cannot be diabled
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "deregistration_delay.timeout_seconds=60"
+      service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=CODER_CE_CLUSTER_NAME-coder-nlb,coder:edition=community"
+
   serviceAccount:
-    # Whether or not to grant the coder service account permissions to manage workspaces. 
-    # This includes permission to manage pods and persistent volume claims in the deployment namespace.
-    # It is recommended to keep this on if you are using Kubernetes templates within Coder.
+    # Lets Coder manage workspace pods and PVCs in its namespace, for the
+    # Kubernetes starter template.
     workspacePerms: true
-  
-    # Provides the service account permission to manage Kubernetes deployments. 
-    # Depends on workspacePerms.
     enableDeployments: true
-    
-  # TLS secret name
-  #tls:
-  #  secretNames:
-  #  - gcp-tls
-
-# External Provisioner Daemon 
-#provisionerDaemon:
-#  pskSecretName: "coder-provisioner-psk"
-
-
-# Additional Configurations
-    #- name: CODER_BLOCK_DIRECT
-    #  value: "false"
-    #- name: CODER_DERP_FORCE_WEBSOCKETS
-    #  value: "false"
-    #- name: CODER_DANGEROUS_ALLOW_PATH_APP_SHARING
-    #  value: "true"
-    #- name: CODER_DANGEROUS_ALLOW_PATH_APP_SITE_OWNER_ACCESS
-    #  value: "true"
