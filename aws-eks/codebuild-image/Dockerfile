@@ -27,11 +27,14 @@ ARG HELM_SHA256=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 # Coder version without the leading "v", for example 2.39.6 (required).
 ARG CODER_VERSION
 
-# The AL2023 minimal image ships curl-minimal, which conflicts with the full
-# curl package. Swap it out first, then install everything.
+# The AL2023 minimal image ships curl-minimal and gnupg2-minimal, which
+# conflict with the full packages. gnupg2-minimal has no gpg-agent, so
+# `gpg --import` fails. Swap both out first, then install everything.
 RUN dnf swap -y curl-minimal curl \
-    && dnf install -y gawk git gnupg2 gzip jq sed tar unzip \
-    && dnf clean all
+    && dnf swap -y gnupg2-minimal gnupg2 \
+    && dnf install -y gawk git gzip jq sed tar unzip \
+    && dnf clean all \
+    && gpg --version
 
 # AWS CLI v2, signature-checked against the AWS CLI release key
 # (https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
