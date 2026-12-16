@@ -51,6 +51,16 @@ coder:
 
   replicaCount: 1
 
+  # coderd runs on the coder-control-plane EKS Auto Mode node pool that
+  # coder-ce-deploy.sh creates (tainted coder.com/node-pool=coder-control-plane).
+  nodeSelector:
+    karpenter.sh/nodepool: coder-control-plane
+  tolerations:
+    - key: coder.com/node-pool
+      operator: Equal
+      value: coder-control-plane
+      effect: NoSchedule
+
   resources:
     limits:
       cpu: 2000m
