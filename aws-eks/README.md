@@ -26,7 +26,7 @@ Marketplace versions published before these files existed launch `community-edit
 1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, three IAM roles, and the CodeBuild job.
 2. **`coder-ce-deploy.sh deploy`** (CodeBuild) runs these steps:
    1. Creates the EKS Auto Mode cluster with eksctl.
-   2. Creates the `coder` and `coder-ws` namespaces and the `coder-ws` service account, and links both pod roles with EKS Pod Identity.
+   2. Creates the `coder` and `coder-ws` namespaces and the `coder-ws` service account, applies the `coder-ws` admission policies, creates the two Coder node pools, and links both pod roles with EKS Pod Identity.
    3. Creates the passwordless `coder_iam` database role from an in-cluster Job.
    4. Installs Coder with Helm.
    5. Restricts the NLB to CloudFront's origin-facing IP ranges.
@@ -37,7 +37,7 @@ Marketplace versions published before these files existed launch `community-edit
    10. Signals the stack. Any failure signals the stack immediately.
 3. **Stack deletion** runs `coder-ce-deploy.sh teardown` before the network is deleted:
    1. Points CloudFront back at its placeholder origin.
-   2. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes.
+   2. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes, and the Coder node pools.
    3. Deletes the EKS cluster, the CloudFront VPC origin and leftover security groups.
    4. Answers CloudFormation's Delete request.
 
@@ -58,7 +58,35 @@ Marketplace versions published before these files existed launch `community-edit
 | `coder` | Coder control plane (coderd) | `coder` | No Role in this namespace, so coderd can't create workspaces here | `CoderServerRole` |
 | `coder-ws` | Workspaces | `coder-ws` (no API token mounted) | None. coderd manages pods, PVCs and deployments here through a Role and RoleBinding from the chart's `coder.serviceAccount.workspaceNamespaces` (no ClusterRole) | `CoderWorkspaceRole` |
 
-In Kubernetes workspace templates, set the namespace to `coder-ws` (the `WorkspaceNamespace` output) and the pod's `service_account_name` to `coder-ws` (`WorkspaceServiceAccount`). Workspaces in `coder` fail, because coderd can't create pods there.
+In Kubernetes workspace templates, set the namespace to `coder-ws` (the `WorkspaceNamespace` output). Workspaces in `coder` fail, because coderd can't create pods there.
+
+### Workspace admission policies (`coder-ws`)
+
+The deployment job applies two `MutatingAdmissionPolicy` objects (Kubernetes 1.36 or later), bound to the `coder-ws` namespace. They change workspace pods at creation, so a template's `kubernetes_pod` or `kubernetes_deployment` spec isn't the whole story. They work the same for every template, including your own:
+
+| Policy | Applies to | Sets |
+| --- | --- | --- |
+| `coder-ws-service-account` | Pods whose service account is blank or `default` | `serviceAccountName: coder-ws` and `automountServiceAccountToken: false`, and removes the Kubernetes API token volume (`kube-api-access-*`) and its mounts |
+| `coder-ws-node-pool` | Pods without a `karpenter.sh/nodepool` node selector | Node selector `karpenter.sh/nodepool: coder-workspaces` and a toleration for the `coder.com/node-pool=coder-workspaces:NoSchedule` taint, added to the pod's own selectors and tolerations |
+
+- **Service account:** workspaces get `CoderWorkspaceRole` and no Kubernetes API token, whether the template sets `service_account_name = "coder-ws"`, `"default"` or nothing. A template that names another service account in `coder-ws` keeps it, along with that account's token and Pod Identity association. The namespace's `default` service account also has `automountServiceAccountToken: false`.
+- **Ordering:** Kubernetes' built-in ServiceAccount admission plugin runs before admission policies, so by then a blank service account already reads `default` and may have its token mounted. That's why the policy matches `default` and removes the token volume. Mutating webhooks run after admission policies, so the EKS Pod Identity webhook injects credentials for `coder-ws`.
+- **Node pool:** to run a workspace on another node pool, set `karpenter.sh/nodepool` in the template's node selector and add a toleration for that pool's taints.
+- **Debugging:** `kubectl get pod -n coder-ws <pod> -o yaml` shows the pod after the policies ran, and `kubectl get mutatingadmissionpolicies` lists them. Both policies use `failurePolicy: Fail`, so if a policy can't be evaluated the pod is rejected rather than created with the default identity.
+
+### Node pools
+
+The deployment job creates two EKS Auto Mode node pools on the built-in `default` NodeClass. Both are on-demand AMD-based M-family instances (no burstable T-family), and both are tainted, so other pods stay on Auto Mode's built-in `general-purpose` pool:
+
+| Node pool | Runs | Instance types | Taint |
+| --- | --- | --- | --- |
+| `coder-control-plane` | coderd (Helm `nodeSelector` and `tolerations`) | `m7a.xlarge`, `m6a.xlarge` (4 vCPU, 16 GiB) | `coder.com/node-pool=coder-control-plane:NoSchedule` |
+| `coder-workspaces` | Workspace pods in `coder-ws` (`coder-ws-node-pool` policy) | `m7a` and `m6a`, `large` to `4xlarge` (2 to 16 vCPU, 8 to 64 GiB) | `coder.com/node-pool=coder-workspaces:NoSchedule` |
+
+- The previous template used `t3.large` (2 vCPU, 8 GiB). `m7a.large` and `m6a.large` are the non-burstable AMD equivalents. coderd requests 2 vCPU and 4 GiB, which doesn't fit on a `large` node after system reservations, so the control plane pool uses `xlarge`.
+- Auto Mode launches the cheapest listed type that fits the pending pods and is offered in the Region. That is usually `m6a`, which costs less than `m7a`. To use only `m7a`, edit the node pool's `node.kubernetes.io/instance-type` requirement.
+- Both pools consolidate only empty nodes, so running workspaces and coderd aren't moved to pack nodes. Nodes are replaced after 14 days (`expireAfter: 336h`). That restarts the single coderd replica, and workspaces on an expiring node get up to 24 hours to stop.
+- Limits: 16 vCPU and 64 GiB for the control plane, 256 vCPU and 1024 GiB for workspaces. Change them with `kubectl edit nodepool <name>`. A re-run of the deployment job resets them.
 
 ### Coder Agents (Amazon Bedrock)
 

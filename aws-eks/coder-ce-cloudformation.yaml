@@ -116,10 +116,11 @@ Parameters:
     ConstraintDescription: 2-20 lowercase letters, numbers, and hyphens, starting with a letter.
 
   KubernetesVersion:
-    Description: Kubernetes version for the EKS cluster.
+    Description: Kubernetes version for the EKS cluster. 1.36 or later, which the workspace admission policies need.
     Type: String
     Default: "1.37"
-    AllowedPattern: '^1\.[0-9]+$'
+    AllowedPattern: '^1\.(3[6-9]|[4-9][0-9])$'
+    ConstraintDescription: Kubernetes 1.36 or later, for example 1.37.
 
   ClusterAdminPrincipalArn:
     Description: >-
@@ -1357,7 +1358,7 @@ Outputs:
     Value: coder-ws
 
   WorkspaceServiceAccount:
-    Description: Kubernetes service account for workspace pods (EKS Pod Identity to CoderWorkspaceRoleArn)
+    Description: Kubernetes service account for workspace pods (EKS Pod Identity to CoderWorkspaceRoleArn). Pods in the workspace namespace that use the default service account are switched to it automatically.
     Value: coder-ws
 
   CoderWorkspaceRoleArn:

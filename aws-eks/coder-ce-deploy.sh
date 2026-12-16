@@ -6,7 +6,9 @@
 # downloads this script from the assets bucket and supplies the environment
 # below. Both actions are idempotent and safe to re-run.
 #
-#   coder-ce-deploy.sh deploy     Create the EKS Auto Mode cluster, install
+#   coder-ce-deploy.sh deploy     Create the EKS Auto Mode cluster, its Coder
+#                                 node pools and workspace admission
+#                                 policies, install
 #                                 Coder, create the first admin, configure
 #                                 the Coder Agents Bedrock providers, point
 #                                 CloudFront at the internal NLB through a
@@ -44,6 +46,11 @@ PARTITION="${AWS_PARTITION:-aws}"
 NAMESPACE="coder"
 WORKSPACE_NAMESPACE="coder-ws"
 WORKSPACE_SERVICE_ACCOUNT="coder-ws"
+# EKS Auto Mode node pools (see apply_node_pools). Each is tainted
+# NODE_POOL_TAINT_KEY=<pool name>:NoSchedule.
+CONTROL_PLANE_NODE_POOL="coder-control-plane"
+WORKSPACE_NODE_POOL="coder-workspaces"
+NODE_POOL_TAINT_KEY="coder.com/node-pool"
 RELEASE="coder"
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
@@ -247,7 +254,9 @@ prepare_namespaces() {
   done
 
   # Workspace pods don't talk to the Kubernetes API, so they get no token.
-  # EKS Pod Identity credentials are injected separately.
+  # EKS Pod Identity credentials are injected separately. The namespace's
+  # default service account gets no token either, in case the admission
+  # policies below are removed.
   kubectl apply -f - << EOF
 apiVersion: v1
 kind: ServiceAccount
@@ -258,6 +267,243 @@ metadata:
     app.kubernetes.io/part-of: coder
     app.kubernetes.io/component: workspace
 automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: ${WORKSPACE_NAMESPACE}
+automountServiceAccountToken: false
+EOF
+}
+
+# Mutating admission policies for pods created in WORKSPACE_NAMESPACE, so
+# every template's workspaces get the same identity and nodes:
+#   coder-ws-service-account  Pods that ask for the "default" service account
+#                             (or leave it blank) run as
+#                             WORKSPACE_SERVICE_ACCOUNT, with no API token.
+#   coder-ws-node-pool        Pods that don't select a node pool themselves
+#                             (karpenter.sh/nodepool) run on WORKSPACE_NODE_POOL.
+# The built-in ServiceAccount admission plugin runs before admission
+# policies: by the time these run, a blank service account reads "default"
+# and its token may be mounted as a kube-api-access-* volume, which the first
+# policy removes. EKS Pod Identity's webhook runs after them, so it sees the
+# final service account. Needs Kubernetes 1.36 or later.
+apply_workspace_policies() {
+  log "Applying the ${WORKSPACE_NAMESPACE} admission policies"
+  kubectl apply -f - << EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: coder-ws-service-account
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: default-service-account
+      expression: >-
+        !has(object.spec.serviceAccountName) ||
+        object.spec.serviceAccountName in ["", "default"]
+  variables:
+    # JSON Pointer paths of the token volume and its mounts, highest index
+    # first so they can be removed in order.
+    - name: removeVolumes
+      expression: >-
+        !has(object.spec.volumes) ? [] :
+        lists.range(size(object.spec.volumes))
+          .map(k, size(object.spec.volumes) - 1 - k)
+          .filter(i, object.spec.volumes[i].name.startsWith("kube-api-access-"))
+          .map(i, "/spec/volumes/" + string(i))
+    - name: removeMounts
+      expression: >-
+        object.spec.containers.transformList(c, container, has(container.volumeMounts),
+          lists.range(size(container.volumeMounts))
+            .map(k, size(container.volumeMounts) - 1 - k)
+            .filter(m, container.volumeMounts[m].name.startsWith("kube-api-access-"))
+            .map(m, "/spec/containers/" + string(c) + "/volumeMounts/" + string(m))
+        ).flatten()
+    - name: removeInitMounts
+      expression: >-
+        !has(object.spec.initContainers) ? [] :
+        object.spec.initContainers.transformList(c, container, has(container.volumeMounts),
+          lists.range(size(container.volumeMounts))
+            .map(k, size(container.volumeMounts) - 1 - k)
+            .filter(m, container.volumeMounts[m].name.startsWith("kube-api-access-"))
+            .map(m, "/spec/initContainers/" + string(c) + "/volumeMounts/" + string(m))
+        ).flatten()
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          [
+            JSONPatch{op: "add", path: "/spec/serviceAccountName", value: "${WORKSPACE_SERVICE_ACCOUNT}"},
+            JSONPatch{op: "add", path: "/spec/serviceAccount", value: "${WORKSPACE_SERVICE_ACCOUNT}"},
+            JSONPatch{op: "add", path: "/spec/automountServiceAccountToken", value: false}
+          ] +
+          (variables.removeVolumes + variables.removeMounts + variables.removeInitMounts)
+            .map(path, JSONPatch{op: "remove", path: path})
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-service-account
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-service-account
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: coder-ws-node-pool
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: no-node-pool-selected
+      expression: >-
+        !has(object.spec.nodeSelector) ||
+        !("karpenter.sh/nodepool" in object.spec.nodeSelector)
+  variables:
+    - name: toleration
+      expression: >-
+        {"key": "${NODE_POOL_TAINT_KEY}", "operator": "Equal",
+         "value": "${WORKSPACE_NODE_POOL}", "effect": "NoSchedule"}
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        # nodeSelector and tolerations are atomic, so they are patched with
+        # JSON Patch rather than an apply configuration.
+        expression: >-
+          (!has(object.spec.nodeSelector)
+            ? [JSONPatch{op: "add", path: "/spec/nodeSelector",
+                value: {"karpenter.sh/nodepool": "${WORKSPACE_NODE_POOL}"}}]
+            : [JSONPatch{op: "add",
+                path: "/spec/nodeSelector/" + jsonpatch.escapeKey("karpenter.sh/nodepool"),
+                value: "${WORKSPACE_NODE_POOL}"}]) +
+          (!has(object.spec.tolerations)
+            ? [JSONPatch{op: "add", path: "/spec/tolerations", value: [variables.toleration]}]
+            : object.spec.tolerations.exists(t, has(t.key) && t.key == "${NODE_POOL_TAINT_KEY}")
+              ? []
+              : [JSONPatch{op: "add", path: "/spec/tolerations/-", value: variables.toleration}])
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-node-pool
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-node-pool
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+EOF
+}
+
+# EKS Auto Mode node pools on the built-in "default" NodeClass: one for the
+# Coder control plane and one for workspaces. Both are tainted, so only
+# coderd (Helm values) and workspace pods (coder-ws-node-pool policy) run on
+# them; everything else stays on Auto Mode's general-purpose pool. Instance
+# types are AMD-based, non-burstable M-family instances: coderd requests 2
+# vCPU and 4 GiB, which needs an xlarge.
+apply_node_pools() {
+  log "Applying the ${CONTROL_PLANE_NODE_POOL} and ${WORKSPACE_NODE_POOL} node pools"
+  kubectl apply -f - << EOF
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ${CONTROL_PLANE_NODE_POOL}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+        - key: ${NODE_POOL_TAINT_KEY}
+          value: ${CONTROL_PLANE_NODE_POOL}
+          effect: NoSchedule
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["m7a.xlarge", "m6a.xlarge"]
+      expireAfter: 336h
+  limits:
+    cpu: "16"
+    memory: 64Gi
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ${WORKSPACE_NODE_POOL}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+        - key: ${NODE_POOL_TAINT_KEY}
+          value: ${WORKSPACE_NODE_POOL}
+          effect: NoSchedule
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+            - m7a.large
+            - m7a.xlarge
+            - m7a.2xlarge
+            - m7a.4xlarge
+            - m6a.large
+            - m6a.xlarge
+            - m6a.2xlarge
+            - m6a.4xlarge
+      expireAfter: 336h
+      terminationGracePeriod: 24h
+  limits:
+    cpu: "256"
+    memory: 1024Gi
+  # Only empty nodes are consolidated, so running workspaces aren't moved.
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
 EOF
 }
 
@@ -708,6 +954,8 @@ deploy() {
   update_kubeconfig
   grant_cluster_admin
   prepare_namespaces
+  apply_workspace_policies
+  apply_node_pools
   associate_pod_roles
   bootstrap_database
   install_coder
@@ -752,6 +1000,10 @@ remove_kubernetes_resources() {
     sleep 20
   done
   [ "$(kubectl get pv -o name | wc -l)" -eq 0 ] || warn "some persistent volumes remain; their EBS volumes may need manual cleanup"
+
+  log "Deleting the Coder node pools"
+  kubectl delete nodepools.karpenter.sh "$CONTROL_PLANE_NODE_POOL" "$WORKSPACE_NODE_POOL" \
+    --ignore-not-found --wait=false || true
 
   for ((i = 1; i <= 45; i++)); do
     [ "$(load_balancers_in_vpc)" = "0" ] && return 0
