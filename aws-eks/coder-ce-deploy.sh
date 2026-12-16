@@ -24,6 +24,7 @@
 #   EKS_CLUSTER_NAME, KUBERNETES_VERSION, CODER_VERSION, STACK_NAME,
 #   AWS_PARTITION, VPC_ID, {PUBLIC,PRIVATE}_SUBNET_{1,2}[_AZ], KMS_KEY_ARN,
 #   CODER_SERVER_ROLE_ARN, CODER_WORKSPACE_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN,
+#   EKS_CLUSTER_ROLE_ARN, EKS_NODE_ROLE_ARN, LOG_RETENTION_DAYS,
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
 #   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
 #   CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN, ASSETS_VERSION,
@@ -56,6 +57,7 @@ NODE_POOL_TAINT_KEY="coder.com/node-pool"
 RELEASE="coder"
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
+EKS_LOG_GROUP="/aws/eks/${CLUSTER}/cluster"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
 # CloudFront reaches the internal NLB through this VPC origin. The
 # distribution's origin starts out as PLACEHOLDER_ORIGIN (see the template)
@@ -195,8 +197,25 @@ stop_port_forward() {
 
 # --- Deploy -----------------------------------------------------------------
 
+# A new major asset release can't update a stack created by an older one (see
+# the README's release table). Failing here rolls the stack update back.
+check_assets_major_version() {
+  local created
+  created="$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+    --query 'cluster.tags."coder:assets-version"' --output text)"
+  case "$created" in
+    [0-9]*.*) ;;
+    *) return 0 ;;
+  esac
+  if [ "${created%%.*}" != "${ASSETS_VERSION%%.*}" ]; then
+    echo "ERROR: this stack was created with asset release ${created}, which asset release ${ASSETS_VERSION} can't update. Delete the stack and create a new one." >&2
+    return 1
+  fi
+}
+
 create_cluster() {
   if cluster_exists; then
+    check_assets_major_version
     log "EKS cluster ${CLUSTER} already exists; skipping creation."
     return 0
   fi
@@ -213,8 +232,11 @@ metadata:
     coder:edition: community
     coder:stack: ${STACK_NAME}
     coder:assets-version: "${ASSETS_VERSION:-unknown}"
+iam:
+  serviceRoleARN: ${EKS_CLUSTER_ROLE_ARN}
 autoModeConfig:
   enabled: true
+  nodeRoleARN: ${EKS_NODE_ROLE_ARN}
 vpc:
   id: ${VPC_ID}
   subnets:
@@ -231,11 +253,21 @@ vpc:
 cloudWatch:
   clusterLogging:
     enableTypes: ["*"]
+    logRetentionInDays: ${LOG_RETENTION_DAYS}
 secretsEncryption:
   keyARN: ${KMS_KEY_ARN}
 EOF
   cat "${WORKDIR}/cluster-config.yaml"
   eksctl create cluster -f "${WORKDIR}/cluster-config.yaml"
+}
+
+# Applied on every run, so a stack update that changes LogRetentionInDays
+# also reaches the control plane log group eksctl created.
+set_log_retention() {
+  log "Setting ${LOG_RETENTION_DAYS}-day retention on ${EKS_LOG_GROUP}"
+  aws logs put-retention-policy --region "$REGION" --log-group-name "$EKS_LOG_GROUP" \
+    --retention-in-days "$LOG_RETENTION_DAYS" ||
+    warn "Could not set the retention of ${EKS_LOG_GROUP}."
 }
 
 grant_cluster_admin() {
@@ -435,8 +467,8 @@ EOF
 # Coder control plane and one for workspaces. Both are tainted, so only
 # coderd (Helm values) and workspace pods (coder-ws-node-pool policy) run on
 # them; everything else stays on Auto Mode's general-purpose pool. Instance
-# types are AMD-based, non-burstable M-family instances: coderd requests 2
-# vCPU and 4 GiB, which needs an xlarge.
+# types are AMD-based, non-burstable M-family instances: coderd is fixed at 1
+# vCPU and 2 GiB, which fits on a large.
 apply_node_pools() {
   log "Applying the ${CONTROL_PLANE_NODE_POOL} and ${WORKSPACE_NODE_POOL} node pools"
   kubectl apply -f - << EOF
@@ -463,7 +495,7 @@ spec:
           values: ["on-demand"]
         - key: node.kubernetes.io/instance-type
           operator: In
-          values: ["m7a.xlarge", "m6a.xlarge"]
+          values: ["m7a.large", "m6a.large"]
       expireAfter: 336h
   limits:
     cpu: "16"
@@ -538,9 +570,15 @@ associate_pod_roles() {
   associate_pod_identity "$WORKSPACE_NAMESPACE" "$WORKSPACE_SERVICE_ACCOUNT" "$CODER_WORKSPACE_ROLE_ARN"
 }
 
-# Create the passwordless coder_iam database role for coderd. CodeBuild runs
-# outside the VPC and cannot reach Aurora, so an in-cluster Job runs psql with
-# the RDS-managed master credential, which is removed again afterwards.
+# Create the passwordless coder_iam database role for coderd and make it the
+# owner of the Coder database, so coderd never holds the master's privileges.
+# The master is granted coder_iam because PostgreSQL 16 only lets it hand the
+# database over to a role it can SET ROLE to. CONNECT on the postgres and
+# template1 databases is revoked from PUBLIC, so coder_iam can only reach its
+# own database; on Aurora template1 may belong to rdsadmin, so that step only
+# warns. CodeBuild runs outside the VPC and cannot reach Aurora, so an
+# in-cluster Job runs psql with the RDS-managed master credential, which is
+# removed again afterwards.
 bootstrap_database() {
   local job="coder-db-bootstrap" i succeeded failed
 
@@ -594,9 +632,15 @@ spec:
               fi
               psql -v ON_ERROR_STOP=1 \\
                 -c "GRANT rds_iam TO \"\${IAM_USER}\";" \\
-                -c "GRANT \"\${PGUSER}\" TO \"\${IAM_USER}\";" \\
-                -c "GRANT ALL PRIVILEGES ON DATABASE \"\${PGDATABASE}\" TO \"\${IAM_USER}\";" \\
-                -c "GRANT ALL ON SCHEMA public TO \"\${IAM_USER}\";"
+                -c "GRANT \"\${IAM_USER}\" TO \"\${PGUSER}\";" \\
+                -c "ALTER DATABASE \"\${PGDATABASE}\" OWNER TO \"\${IAM_USER}\";"
+              for db in postgres template1; do
+                if [ "\$db" = "\$PGDATABASE" ]; then continue; fi
+                psql -v ON_ERROR_STOP=1 \\
+                  -c "GRANT CONNECT ON DATABASE \"\$db\" TO \"\${PGUSER}\";" \\
+                  -c "REVOKE CONNECT ON DATABASE \"\$db\" FROM PUBLIC;" \\
+                  || echo "WARNING: could not revoke CONNECT on database \$db from PUBLIC."
+              done
               echo "RDS IAM bootstrap complete for \${IAM_USER}."
 EOF
 
@@ -955,11 +999,14 @@ deploy() {
   require_env REGION CLUSTER KUBERNETES_VERSION CODER_VERSION STACK_NAME VPC_ID \
     PUBLIC_SUBNET_1 PUBLIC_SUBNET_1_AZ PUBLIC_SUBNET_2 PUBLIC_SUBNET_2_AZ \
     PRIVATE_SUBNET_1 PRIVATE_SUBNET_1_AZ PRIVATE_SUBNET_2 PRIVATE_SUBNET_2_AZ \
-    KMS_KEY_ARN CODER_SERVER_ROLE_ARN CODER_WORKSPACE_ROLE_ARN DB_HOST DB_PORT DB_NAME \
+    KMS_KEY_ARN CODER_SERVER_ROLE_ARN CODER_WORKSPACE_ROLE_ARN EKS_CLUSTER_ROLE_ARN \
+    EKS_NODE_ROLE_ARN LOG_RETENTION_DAYS DB_HOST DB_PORT DB_NAME \
     DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
-    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN CODER_CE_ASSETS_DIR
+    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN CODER_CE_ASSETS_DIR \
+    ASSETS_VERSION
 
   create_cluster
+  set_log_retention
   update_kubeconfig
   grant_cluster_admin
   prepare_namespaces
@@ -1118,6 +1165,16 @@ delete_vpc_origin() {
   return 1
 }
 
+# EKS doesn't delete its control plane log group with the cluster.
+delete_eks_log_group() {
+  local output
+  if output="$(aws logs delete-log-group --region "$REGION" --log-group-name "$EKS_LOG_GROUP" 2>&1)"; then
+    log "Deleted log group ${EKS_LOG_GROUP}"
+  elif ! grep -q ResourceNotFoundException <<< "$output"; then
+    warn "Could not delete log group ${EKS_LOG_GROUP}: ${output}"
+  fi
+}
+
 teardown() {
   require_env REGION CLUSTER VPC_ID
 
@@ -1129,7 +1186,7 @@ teardown() {
   else
     log "EKS cluster ${CLUSTER} does not exist; nothing to delete in EKS."
   fi
-
+  delete_eks_log_group
   delete_vpc_origin
   remove_leftover_network_resources
   aws ssm delete-parameters --region "$REGION" \

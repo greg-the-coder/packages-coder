@@ -23,11 +23,11 @@ Marketplace versions published before these files existed launch `community-edit
 
 ## What the stack does
 
-1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, three IAM roles, and the CodeBuild job.
+1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, the IAM roles (including the EKS cluster and node roles), the log groups, and the CodeBuild job.
 2. **`coder-ce-deploy.sh deploy`** (CodeBuild) runs these steps, after the job has checked every asset against the SHA-256 in the template (see [Asset releases](#asset-releases)):
-   1. Creates the EKS Auto Mode cluster with eksctl.
+   1. Creates the EKS Auto Mode cluster with eksctl, using the stack's EKS cluster and node roles.
    2. Creates the `coder` and `coder-ws` namespaces and the `coder-ws` service account, applies the `coder-ws` admission policies, creates the two Coder node pools, and links both pod roles with EKS Pod Identity.
-   3. Creates the passwordless `coder_iam` database role from an in-cluster Job.
+   3. Creates the passwordless `coder_iam` database role from an in-cluster Job and makes it the owner of the Coder database (see [Database](#database)).
    4. Installs Coder with Helm.
    5. Restricts the NLB to CloudFront's origin-facing IP ranges.
    6. Creates the first admin over a port-forward, before the deployment is reachable.
@@ -38,10 +38,20 @@ Marketplace versions published before these files existed launch `community-edit
 3. **Stack deletion** runs `coder-ce-deploy.sh teardown` before the network is deleted:
    1. Points CloudFront back at its placeholder origin.
    2. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes, and the Coder node pools.
-   3. Deletes the EKS cluster, the CloudFront VPC origin and leftover security groups.
+   3. Deletes the EKS cluster and its control plane log group, the CloudFront VPC origin and leftover security groups.
    4. Answers CloudFormation's Delete request.
 
-   Aurora is kept as a final snapshot. The CloudFront log bucket is retained, and its logs expire after 90 days.
+   Aurora is kept as a final snapshot. The CloudFront log bucket is retained, and its logs expire after 90 days. The CodeBuild and Lambda log groups are deleted with the stack.
+
+### Database
+
+- Aurora PostgreSQL Serverless v2 scales between 0.5 ACU and `DatabaseMaxCapacity` (default 16 ACU, up to 128). Raise it with a stack update if Aurora stays at its maximum.
+- coderd connects as `coder_iam` with RDS IAM authentication. `coder_iam` owns the Coder database and so its `public` schema, where Coder's migrations create their tables. It isn't a member of the master user and has no other privileges.
+- The master user is a member of `coder_iam`, which PostgreSQL 16 and later require to hand the database over. CONNECT on the `postgres` and `template1` databases is revoked from `PUBLIC`. On Aurora, `template1` may belong to `rdsadmin`; the job then only logs a warning.
+
+### Logs
+
+`LogRetentionInDays` (default 30) sets the retention of the CodeBuild job's log group (`/aws/codebuild/<stack>-deploy`), both Lambda log groups (`/aws/lambda/<stack>-deploy-trigger`, `/aws/lambda/<stack>-az-selector`) and the EKS control plane log group (`/aws/eks/<cluster>/cluster`, all log types). The deployment job applies it to the EKS log group on every run, so a stack update changes it too.
 
 ### Network
 
@@ -80,10 +90,10 @@ The deployment job creates two EKS Auto Mode node pools on the built-in `default
 
 | Node pool | Runs | Instance types | Taint |
 | --- | --- | --- | --- |
-| `coder-control-plane` | coderd (Helm `nodeSelector` and `tolerations`) | `m7a.xlarge`, `m6a.xlarge` (4 vCPU, 16 GiB) | `coder.com/node-pool=coder-control-plane:NoSchedule` |
+| `coder-control-plane` | coderd (Helm `nodeSelector` and `tolerations`) | `m7a.large`, `m6a.large` (2 vCPU, 8 GiB) | `coder.com/node-pool=coder-control-plane:NoSchedule` |
 | `coder-workspaces` | Workspace pods in `coder-ws` (`coder-ws-node-pool` policy) | `m7a` and `m6a`, `large` to `4xlarge` (2 to 16 vCPU, 8 to 64 GiB) | `coder.com/node-pool=coder-workspaces:NoSchedule` |
 
-- The previous template used `t3.large` (2 vCPU, 8 GiB). `m7a.large` and `m6a.large` are the non-burstable AMD equivalents. coderd requests 2 vCPU and 4 GiB, which doesn't fit on a `large` node after system reservations, so the control plane pool uses `xlarge`.
+- The previous template used `t3.large` (2 vCPU, 8 GiB). `m7a.large` and `m6a.large` are the non-burstable AMD equivalents. coderd has a fixed 1 vCPU and 2 GiB (requests equal limits), which fits on a `large` node.
 - Auto Mode launches the cheapest listed type that fits the pending pods and is offered in the Region. That is usually `m6a`, which costs less than `m7a`. To use only `m7a`, edit the node pool's `node.kubernetes.io/instance-type` requirement.
 - Both pools consolidate only empty nodes, so running workspaces and coderd aren't moved to pack nodes. Nodes are replaced after 14 days (`expireAfter: 336h`). That restarts the single coderd replica, and workspaces on an expiring node get up to 24 hours to stop.
 - Limits: 16 vCPU and 64 GiB for the control plane, 256 vCPU and 1024 GiB for workspaces. Change them with `kubectl edit nodepool <name>`. A re-run of the deployment job resets them.
@@ -107,7 +117,9 @@ Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents
 
 | Role | Used by | Permissions |
 | --- | --- | --- |
-| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, CloudFront VPC origins tagged `coder:stack=<stack name>`, `/coder-ce/<cluster>/*` SSM parameters, and passing the two pod roles |
+| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/) without IAM writes, scoped to `eksctl-<cluster>-*` stacks and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, CloudFront VPC origins tagged `coder:stack=<stack name>`, `/coder-ce/<cluster>/*` SSM parameters and `/aws/eks/<cluster>/*` log groups. It can pass the EKS cluster and node roles (to EKS only) and the two pod roles, but can't create, change or attach policies to IAM roles |
+| `CoderEksClusterRole` | EKS cluster (Auto Mode) | `AmazonEKSClusterPolicy` and the Auto Mode policies `AmazonEKSComputePolicy`, `AmazonEKSBlockStoragePolicy`, `AmazonEKSLoadBalancingPolicy`, `AmazonEKSNetworkingPolicy`, plus `AmazonEKSVPCResourceController` |
+| `CoderEksNodeRole` | EKS Auto Mode nodes | `AmazonEKSWorkerNodeMinimalPolicy`, `AmazonEC2ContainerRegistryPullOnly`, and (in the `aws` partition) `AmazonElasticContainerRegistryPublicReadOnly` |
 | `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster. When enabled, invoking the Coder Agents models above on Bedrock and subscribing to their Marketplace products |
 | `CoderWorkspaceRole` | Workspace pods (EKS Pod Identity, `coder-ws/coder-ws` service account only) | None. Attach policies to the `CoderWorkspaceRoleArn` output to give workspaces AWS access |
 | `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project |
@@ -122,13 +134,18 @@ Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents
 
 ## Asset releases
 
-The four `coder-ce-*` files above are versioned together as an **asset release**, independently of Coder releases. The first release is `1.0.0`.
+The four `coder-ce-*` files above are versioned together as an **asset release**, independently of Coder releases. The first release was `1.0.0`.
+
+| Release | Changes | Upgrading from the previous release |
+| --- | --- | --- |
+| `1.0.0` | First release, used to test the release versioning and SHA-256 integrity checks | |
+| `1.0.1` | CloudFormation owns the EKS cluster and node roles, and the deployment job has no IAM write permissions. `coder_iam` owns the Coder database instead of being a member of the master user. New `DatabaseMaxCapacity` and `LogRetentionInDays` parameters. coderd fixed at 1 vCPU and 2 GiB on `large` control-plane nodes | Recreate test stacks made with `1.0.0` instead of updating them: an updated cluster would keep the IAM roles eksctl created, which the new deployment job can't delete on teardown |
 
 - **The template is the trust anchor.** `Mappings.Release.Assets` in `coder-ce-cloudformation.yaml` holds the release `Version` and a SHA-256 for each of the other three files. The CodeBuild job downloads them from `<AssetsPrefix>v<Version>/` and checks every hash with `sha256sum --check --strict` before running anything. A missing or changed file fails the deployment, or the stack deletion, and nothing is executed. `coder-ce-deploy.sh` only reads those verified copies and downloads no assets itself.
 - **The version is part of the template, not a parameter.** `AssetsPrefix` is only the root (`community-edition/`). A stack update that keeps the previous parameter values still runs the new template's files, and no parameter can pair a template with files from another release.
 - **Published releases are immutable.** `sync_ce_assets.sh` uploads with a conditional write (`If-None-Match: *`). It skips a file that is already published and identical, and fails if the contents differ. The bucket policy denies unconditional writes and deletes under `community-edition/v*`. Changing any of the four files therefore means a new version, and so a new template URL in the listing.
 - **Coder releases change only `CoderVersion`.** Each Marketplace version launches the current asset release's template with `param_CoderVersion` set, and is titled `Coder vX.Y.Z (CE <asset version>)`. The template's own `CoderVersion` default is frozen at the version that was current when the asset release was made, and only affects direct launches.
-- **Updating a stack to a newer asset release** re-runs the deployment job, because `AssetsVersion` is one of the deploy trigger's properties. The `AssetsVersion` stack output and the `coder:assets-version` EKS cluster tag show which release a stack was created with.
+- **Updating a stack to a newer asset release** re-runs the deployment job, because `AssetsVersion` is one of the deploy trigger's properties. The `AssetsVersion` stack output and the `coder:assets-version` EKS cluster tag show which release a stack was created with. The deployment job fails, and so the stack update rolls back, when that tag's major version differs from the new release's.
 - **Versioning:** bump the major version when existing stacks must be recreated or a stack update is unsafe, the minor version for new parameters or behaviour that is safe on update, and the patch version for fixes.
 
 ### Changing an asset
