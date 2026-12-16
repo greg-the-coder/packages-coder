@@ -221,7 +221,9 @@ Resources:
           IncludeCookies: false
           Prefix: cloudfront-logs/
         Origins:
-          # Replaced with the Coder NLB hostname by coder-ce-deploy.sh.
+          # coder-ce-deploy.sh replaces this placeholder with the Coder NLB,
+          # an internal load balancer that CloudFront reaches through a
+          # CloudFront VPC origin, and restores it on teardown.
           - Id: coder-nlb-origin
             DomainName: placeholder.example.com
             CustomOriginConfig:
@@ -430,6 +432,7 @@ Resources:
                       - autoscaling.amazonaws.com
                       - elasticloadbalancing.amazonaws.com
                       - spot.amazonaws.com
+                      - vpcorigin.cloudfront.amazonaws.com
               - Sid: PassCoderPodRoles
                 Effect: Allow
                 Action:
@@ -480,6 +483,37 @@ Resources:
                   - cloudfront:GetDistributionConfig
                   - cloudfront:UpdateDistribution
                 Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CoderCloudFrontDistribution}'
+              # The CloudFront VPC origin for the internal NLB. Creation is
+              # allowed only with this stack's coder:stack tag, and the other
+              # actions only on VPC origins that carry it.
+              - Sid: CloudFrontVpcOriginCreate
+                Effect: Allow
+                Action: cloudfront:CreateVpcOrigin
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/coder:stack: !Ref AWS::StackName
+              - Sid: CloudFrontVpcOriginTag
+                Effect: Allow
+                Action: cloudfront:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:vpcorigin/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/coder:stack: !Ref AWS::StackName
+              - Sid: CloudFrontVpcOriginList
+                Effect: Allow
+                Action: cloudfront:ListVpcOrigins
+                Resource: '*'
+              - Sid: CloudFrontVpcOriginManage
+                Effect: Allow
+                Action:
+                  - cloudfront:GetVpcOrigin
+                  - cloudfront:UpdateVpcOrigin
+                  - cloudfront:DeleteVpcOrigin
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:vpcorigin/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/coder:stack: !Ref AWS::StackName
       Tags:
         - Key: coder:edition
           Value: community
@@ -659,11 +693,109 @@ Resources:
       InternetGatewayId: !Ref InternetGateway
       VpcId: !Ref CoderVPC
 
+  # Picks the two Availability Zones for the subnets. It skips the zone IDs
+  # that EKS doesn't support for cluster subnets or that CloudFront VPC
+  # origins don't support (use1-az3, usw1-az2, apne1-az3, cac1-az3), which
+  # !GetAZs can return.
+  AvailabilityZoneSelectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) Availability Zone selector'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: describe-availability-zones
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeAvailabilityZones
+                Resource: '*'
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  AvailabilityZoneSelectorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: !Sub 'Selects supported Availability Zones for ${EKSClusterName}'
+      Handler: index.handler
+      Role: !GetAtt AvailabilityZoneSelectorRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import urllib.request
+
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def respond(event, context, status, data=None, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch log stream {context.log_stream_name}",
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or event["LogicalResourceId"],
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      respond(event, context, "SUCCESS")
+                      return
+                  excluded = set(event["ResourceProperties"]["ExcludedZoneIds"])
+                  zones = boto3.client("ec2").describe_availability_zones(Filters=[
+                      {"Name": "zone-type", "Values": ["availability-zone"]},
+                      {"Name": "state", "Values": ["available"]},
+                  ])["AvailabilityZones"]
+                  names = sorted(z["ZoneName"] for z in zones
+                                 if z["OptInStatus"] == "opt-in-not-required"
+                                 and z["ZoneId"] not in excluded)
+                  log.info("Supported Availability Zones: %s", names)
+                  if len(names) < 2:
+                      raise RuntimeError(f"Need two supported Availability Zones, found {names}")
+                  respond(event, context, "SUCCESS", {"Zone1": names[0], "Zone2": names[1]})
+              except Exception as e:
+                  log.exception("Request failed")
+                  respond(event, context, "FAILED", reason=str(e)[:500])
+      Tags:
+        - Key: coder:edition
+          Value: community
+
+  AvailabilityZones:
+    Type: Custom::AvailabilityZones
+    Properties:
+      ServiceToken: !GetAtt AvailabilityZoneSelectorFunction.Arn
+      ExcludedZoneIds:
+        - use1-az3
+        - usw1-az2
+        - apne1-az3
+        - cac1-az3
+
   PublicSubnet1:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref CoderVPC
-      AvailabilityZone: !Select [0, !GetAZs '']
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone1
       CidrBlock: 192.168.0.0/19
       MapPublicIpOnLaunch: true
       Tags:
@@ -678,7 +810,7 @@ Resources:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref CoderVPC
-      AvailabilityZone: !Select [1, !GetAZs '']
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone2
       CidrBlock: 192.168.32.0/19
       MapPublicIpOnLaunch: true
       Tags:
@@ -693,7 +825,7 @@ Resources:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref CoderVPC
-      AvailabilityZone: !Select [0, !GetAZs '']
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone1
       CidrBlock: 192.168.96.0/19
       Tags:
         - Key: Name
@@ -707,7 +839,7 @@ Resources:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref CoderVPC
-      AvailabilityZone: !Select [1, !GetAZs '']
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone2
       CidrBlock: 192.168.128.0/19
       Tags:
         - Key: Name

@@ -9,11 +9,13 @@
 #   coder-ce-deploy.sh deploy     Create the EKS Auto Mode cluster, install
 #                                 Coder, create the first admin, configure
 #                                 the Coder Agents Bedrock providers, point
-#                                 CloudFront at the NLB, and signal the
+#                                 CloudFront at the internal NLB through a
+#                                 CloudFront VPC origin, and signal the
 #                                 stack's wait condition.
 #   coder-ce-deploy.sh teardown   Remove everything created outside
 #                                 CloudFormation (load balancer, volumes,
-#                                 EKS cluster, leftover security groups) and
+#                                 EKS cluster, CloudFront VPC origin,
+#                                 leftover security groups) and
 #                                 answer the stack's Delete request.
 #
 # Environment (set by the CodeBuild project):
@@ -46,6 +48,14 @@ RELEASE="coder"
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/coder-ce/${CLUSTER}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
+# CloudFront reaches the internal NLB through this VPC origin. The
+# distribution's origin starts out as PLACEHOLDER_ORIGIN (see the template)
+# and goes back to it on teardown, so the VPC origin can be deleted.
+VPC_ORIGIN_NAME="${CLUSTER}-${REGION}"
+VPC_ORIGIN_ID=""
+PLACEHOLDER_ORIGIN="placeholder.example.com"
+ORIGIN_READ_TIMEOUT=120
+ORIGIN_KEEPALIVE_TIMEOUT=30
 BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
 # Coder Agents models run in Amazon Bedrock in us-east-1: Claude through the
 # bedrock-runtime US cross-Region inference profiles, and the OpenAI GPT
@@ -366,6 +376,7 @@ install_coder() {
     -e "s|CODER_CE_AWS_REGION|${REGION}|g" \
     -e "s|CODER_CE_CLUSTER_NAME|${CLUSTER}|g" \
     -e "s|CODER_CE_WORKSPACE_NAMESPACE|${WORKSPACE_NAMESPACE}|g" \
+    -e "s|CODER_CE_LB_SUBNETS|${PRIVATE_SUBNET_1},${PRIVATE_SUBNET_2}|g" \
     "$values"
 
   log "Installing Coder ${CODER_VERSION} with Helm"
@@ -552,8 +563,69 @@ load_balancer_hostname() {
     -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2> /dev/null
 }
 
+# Prints the ID of this stack's CloudFront VPC origin, if it exists.
+find_vpc_origin() {
+  local marker="" page id
+  while :; do
+    page="$(aws cloudfront list-vpc-origins ${marker:+--marker "$marker"} --output json)"
+    id="$(jq -r --arg n "$VPC_ORIGIN_NAME" \
+      '[.VpcOriginList.Items // [] | .[] | select(.Name == $n)][0].Id // empty' <<< "$page")"
+    if [ -n "$id" ]; then
+      echo "$id"
+      return 0
+    fi
+    marker="$(jq -r '.VpcOriginList.NextMarker // empty' <<< "$page")"
+    [ -n "$marker" ] || return 0
+  done
+}
+
+vpc_origin_status() {
+  aws cloudfront get-vpc-origin --id "$1" --query 'VpcOrigin.Status' --output text
+}
+
+wait_vpc_origin_deployed() {
+  local id="$1" status="" i
+  for ((i = 1; i <= 60; i++)); do
+    status="$(vpc_origin_status "$id")"
+    [ "$status" = "Deployed" ] && return 0
+    log "Waiting for CloudFront VPC origin ${id} to deploy (${status}, ${i}/60)"
+    sleep 30
+  done
+  echo "ERROR: CloudFront VPC origin ${id} is ${status}, not Deployed." >&2
+  return 1
+}
+
+# Create (or repoint) the CloudFront VPC origin for the internal NLB and set
+# VPC_ORIGIN_ID.
+ensure_vpc_origin() {
+  local lb_arn="$1" config tags current
+
+  config="$(jq -cn --arg n "$VPC_ORIGIN_NAME" --arg a "$lb_arn" \
+    '{Name: $n, Arn: $a, HTTPPort: 80, HTTPSPort: 443, OriginProtocolPolicy: "http-only"}')"
+  VPC_ORIGIN_ID="$(find_vpc_origin)"
+  if [ -z "$VPC_ORIGIN_ID" ]; then
+    log "Creating CloudFront VPC origin ${VPC_ORIGIN_NAME}"
+    tags="$(jq -cn --arg s "$STACK_NAME" \
+      '{Items: [{Key: "coder:stack", Value: $s}, {Key: "coder:edition", Value: "community"}]}')"
+    VPC_ORIGIN_ID="$(aws cloudfront create-vpc-origin --vpc-origin-endpoint-config "$config" \
+      --tags "$tags" --query 'VpcOrigin.Id' --output text)"
+  else
+    current="$(aws cloudfront get-vpc-origin --id "$VPC_ORIGIN_ID" --output json)"
+    if [ "$(jq -r '.VpcOrigin.VpcOriginEndpointConfig.Arn' <<< "$current")" != "$lb_arn" ]; then
+      wait_vpc_origin_deployed "$VPC_ORIGIN_ID"
+      current="$(aws cloudfront get-vpc-origin --id "$VPC_ORIGIN_ID" --output json)"
+      log "Pointing CloudFront VPC origin ${VPC_ORIGIN_ID} at ${lb_arn}"
+      aws cloudfront update-vpc-origin --id "$VPC_ORIGIN_ID" \
+        --if-match "$(jq -r '.ETag' <<< "$current")" \
+        --vpc-origin-endpoint-config "$config" > /dev/null
+    fi
+  fi
+  wait_vpc_origin_deployed "$VPC_ORIGIN_ID"
+  log "CloudFront VPC origin ${VPC_ORIGIN_ID} is deployed"
+}
+
 connect_cloudfront() {
-  local hostname="" i config etag current
+  local hostname="" i lb_arn config etag
 
   for ((i = 1; i <= 40; i++)); do
     hostname="$(load_balancer_hostname || true)"
@@ -568,14 +640,28 @@ connect_cloudfront() {
   fi
   log "Load balancer: ${hostname}"
 
+  lb_arn="$(aws elbv2 describe-load-balancers --region "$REGION" \
+    --query "LoadBalancers[?DNSName=='${hostname}'].LoadBalancerArn | [0]" --output text)"
+  if [ -z "$lb_arn" ] || [ "$lb_arn" = "None" ]; then
+    echo "ERROR: no load balancer has the DNS name ${hostname}." >&2
+    return 1
+  fi
+  log "Waiting for load balancer ${lb_arn} to become active"
+  aws elbv2 wait load-balancer-available --region "$REGION" --load-balancer-arns "$lb_arn"
+  ensure_vpc_origin "$lb_arn"
+
   config="$(aws cloudfront get-distribution-config --id "$CLOUDFRONT_DISTRIBUTION_ID")"
-  current="$(jq -r '.DistributionConfig.Origins.Items[0].DomainName' <<< "$config")"
-  if [ "$current" = "$hostname" ]; then
-    log "CloudFront already points at the load balancer."
+  if jq -e --arg h "$hostname" --arg id "$VPC_ORIGIN_ID" \
+    '.DistributionConfig.Origins.Items[0] | .DomainName == $h and .VpcOriginConfig.VpcOriginId == $id' \
+    <<< "$config" > /dev/null; then
+    log "CloudFront already uses the VPC origin."
   else
-    log "Pointing CloudFront ${CLOUDFRONT_DISTRIBUTION_ID} at ${hostname}"
+    log "Pointing CloudFront ${CLOUDFRONT_DISTRIBUTION_ID} at VPC origin ${VPC_ORIGIN_ID} (${hostname})"
     etag="$(jq -r '.ETag' <<< "$config")"
-    jq --arg h "$hostname" '.DistributionConfig | .Origins.Items[0].DomainName = $h' \
+    jq --arg h "$hostname" --arg id "$VPC_ORIGIN_ID" \
+      --argjson r "$ORIGIN_READ_TIMEOUT" --argjson k "$ORIGIN_KEEPALIVE_TIMEOUT" \
+      '.DistributionConfig | .Origins.Items[0] |= (del(.CustomOriginConfig) | .DomainName = $h
+        | .VpcOriginConfig = {VpcOriginId: $id, OriginReadTimeout: $r, OriginKeepaliveTimeout: $k})' \
       <<< "$config" > "${WORKDIR}/distribution-config.json"
     aws cloudfront update-distribution --id "$CLOUDFRONT_DISTRIBUTION_ID" \
       --distribution-config "file://${WORKDIR}/distribution-config.json" \
@@ -716,9 +802,64 @@ remove_leftover_network_resources() {
   done
 }
 
+# Point the distribution back at the placeholder origin so the VPC origin is
+# no longer in use. CloudFront deploys the change while the cluster is
+# deleted; delete_vpc_origin waits for it.
+detach_cloudfront_origin() {
+  local config etag
+  [ -n "${CLOUDFRONT_DISTRIBUTION_ID:-}" ] || return 0
+  config="$(aws cloudfront get-distribution-config --id "$CLOUDFRONT_DISTRIBUTION_ID")"
+  if ! jq -e '.DistributionConfig.Origins.Items[0].VpcOriginConfig' <<< "$config" > /dev/null; then
+    return 0
+  fi
+  log "Pointing CloudFront ${CLOUDFRONT_DISTRIBUTION_ID} back at ${PLACEHOLDER_ORIGIN}"
+  etag="$(jq -r '.ETag' <<< "$config")"
+  jq --arg h "$PLACEHOLDER_ORIGIN" \
+    --argjson r "$ORIGIN_READ_TIMEOUT" --argjson k "$ORIGIN_KEEPALIVE_TIMEOUT" \
+    '.DistributionConfig | .Origins.Items[0] |= (del(.VpcOriginConfig) | .DomainName = $h
+      | .CustomOriginConfig = {HTTPPort: 80, HTTPSPort: 443, OriginProtocolPolicy: "http-only",
+          OriginReadTimeout: $r, OriginKeepaliveTimeout: $k})' \
+    <<< "$config" > "${WORKDIR}/distribution-config.json"
+  aws cloudfront update-distribution --id "$CLOUDFRONT_DISTRIBUTION_ID" \
+    --distribution-config "file://${WORKDIR}/distribution-config.json" \
+    --if-match "$etag" > /dev/null
+}
+
+delete_vpc_origin_once() {
+  local id="$1" etag
+  etag="$(aws cloudfront get-vpc-origin --id "$id" --query 'ETag' --output text)" || return 1
+  aws cloudfront delete-vpc-origin --id "$id" --if-match "$etag" > /dev/null
+}
+
+# Delete the VPC origin and wait until it is gone, so CloudFront releases its
+# network interfaces in the private subnets before the VPC is deleted.
+delete_vpc_origin() {
+  local id i
+  id="$(find_vpc_origin)"
+  [ -n "$id" ] || return 0
+
+  if [ -n "${CLOUDFRONT_DISTRIBUTION_ID:-}" ]; then
+    log "Waiting for CloudFront to finish deploying"
+    aws cloudfront wait distribution-deployed --id "$CLOUDFRONT_DISTRIBUTION_ID"
+  fi
+  if [ "$(vpc_origin_status "$id")" != "Deleting" ]; then
+    log "Deleting CloudFront VPC origin ${id}"
+    # Fails while the VPC origin is still deploying or in use; retry.
+    retry 20 30 delete_vpc_origin_once "$id"
+  fi
+  for ((i = 1; i <= 60; i++)); do
+    aws cloudfront get-vpc-origin --id "$id" > /dev/null 2>&1 || return 0
+    log "Waiting for CloudFront VPC origin ${id} to be deleted (${i}/60)"
+    sleep 30
+  done
+  echo "ERROR: CloudFront VPC origin ${id} was not deleted." >&2
+  return 1
+}
+
 teardown() {
   require_env REGION CLUSTER VPC_ID
 
+  detach_cloudfront_origin
   if cluster_exists; then
     remove_kubernetes_resources
     log "Deleting EKS cluster ${CLUSTER}"
@@ -727,6 +868,7 @@ teardown() {
     log "EKS cluster ${CLUSTER} does not exist; nothing to delete in EKS."
   fi
 
+  delete_vpc_origin
   remove_leftover_network_resources
   aws ssm delete-parameters --region "$REGION" \
     --names "${SSM_PREFIX}/cluster-name" "${SSM_PREFIX}/region" "${SSM_PREFIX}/coder-url" > /dev/null || true
