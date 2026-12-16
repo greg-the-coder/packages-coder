@@ -8,14 +8,14 @@ Customer documentation: [Install Coder on AWS](https://coder.com/docs/install/se
 
 | File | Purpose | Published to S3 |
 | --- | --- | --- |
-| `coder-ce-cloudformation.yaml` | CloudFormation stack launched from the Marketplace listing | `community-edition/coder-ce-cloudformation.yaml` |
-| `coder-ce-deploy.sh` | Deploy and teardown logic run by the stack's CodeBuild job | `community-edition/coder-ce-deploy.sh` |
-| `coder-ce-helm-values.yaml` | Helm values for Coder | `community-edition/coder-ce-helm-values.yaml` |
-| `coder-ce-storageclass.yaml` | Default gp3 EBS StorageClass (EKS Auto Mode) | `community-edition/coder-ce-storageclass.yaml` |
+| `coder-ce-cloudformation.yaml` | CloudFormation stack launched from the Marketplace listing | `community-edition/v<version>/coder-ce-cloudformation.yaml` |
+| `coder-ce-deploy.sh` | Deploy and teardown logic run by the stack's CodeBuild job | `community-edition/v<version>/coder-ce-deploy.sh` |
+| `coder-ce-helm-values.yaml` | Helm values for Coder | `community-edition/v<version>/coder-ce-helm-values.yaml` |
+| `coder-ce-storageclass.yaml` | Default gp3 EBS StorageClass (EKS Auto Mode) | `community-edition/v<version>/coder-ce-storageclass.yaml` |
 | `codebuild-image/` | Verified image the CodeBuild job runs in, with the AWS CLI, kubectl, eksctl, Helm, and the matching Coder CLI and Terraform. Also usable for custom Coder deployment automation ([README](./codebuild-image/README.md)) | No, published to ECR Public |
 | `seller/marketplace-notifications.yaml` | One-time stack in the seller account: emails on Marketplace change set success, failure or cancellation | No |
 
-All S3 objects live in `s3://codermktplc-assets/`.
+All S3 objects live in `s3://codermktplc-assets/`. `<version>` is the asset release version (see [Asset releases](#asset-releases)), not the Coder version.
 
 ### Legacy objects
 
@@ -24,7 +24,7 @@ Marketplace versions published before these files existed launch `community-edit
 ## What the stack does
 
 1. **CloudFormation** creates the VPC, Aurora (IAM authentication enabled, RDS-managed master password), CloudFront, a KMS key, the admin password secret, three IAM roles, and the CodeBuild job.
-2. **`coder-ce-deploy.sh deploy`** (CodeBuild) runs these steps:
+2. **`coder-ce-deploy.sh deploy`** (CodeBuild) runs these steps, after the job has checked every asset against the SHA-256 in the template (see [Asset releases](#asset-releases)):
    1. Creates the EKS Auto Mode cluster with eksctl.
    2. Creates the `coder` and `coder-ws` namespaces and the `coder-ws` service account, applies the `coder-ws` admission policies, creates the two Coder node pools, and links both pod roles with EKS Pod Identity.
    3. Creates the passwordless `coder_iam` database role from an in-cluster Job.
@@ -120,21 +120,57 @@ Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents
 - **Upgrade Coder**: update the stack with a new `CoderVersion`. This re-runs the deployment job. The Kubernetes version is not upgraded automatically.
 - **kubectl access**: set `ClusterAdminPrincipalArn` to your IAM role or user.
 
+## Asset releases
+
+The four `coder-ce-*` files above are versioned together as an **asset release**, independently of Coder releases. The first release is `1.0.0`.
+
+- **The template is the trust anchor.** `Mappings.Release.Assets` in `coder-ce-cloudformation.yaml` holds the release `Version` and a SHA-256 for each of the other three files. The CodeBuild job downloads them from `<AssetsPrefix>v<Version>/` and checks every hash with `sha256sum --check --strict` before running anything. A missing or changed file fails the deployment, or the stack deletion, and nothing is executed. `coder-ce-deploy.sh` only reads those verified copies and downloads no assets itself.
+- **The version is part of the template, not a parameter.** `AssetsPrefix` is only the root (`community-edition/`). A stack update that keeps the previous parameter values still runs the new template's files, and no parameter can pair a template with files from another release.
+- **Published releases are immutable.** `sync_ce_assets.sh` uploads with a conditional write (`If-None-Match: *`). It skips a file that is already published and identical, and fails if the contents differ. The bucket policy denies unconditional writes and deletes under `community-edition/v*`. Changing any of the four files therefore means a new version, and so a new template URL in the listing.
+- **Coder releases change only `CoderVersion`.** Each Marketplace version launches the current asset release's template with `param_CoderVersion` set, and is titled `Coder vX.Y.Z (CE <asset version>)`. The template's own `CoderVersion` default is frozen at the version that was current when the asset release was made, and only affects direct launches.
+- **Updating a stack to a newer asset release** re-runs the deployment job, because `AssetsVersion` is one of the deploy trigger's properties. The `AssetsVersion` stack output and the `coder:assets-version` EKS cluster tag show which release a stack was created with.
+- **Versioning:** bump the major version when existing stacks must be recreated or a stack update is unsafe, the minor version for new parameters or behaviour that is safe on update, and the patch version for fixes.
+
+### Changing an asset
+
+1. Edit the files and bump `Mappings.Release.Assets.Version` in `coder-ce-cloudformation.yaml`.
+2. Run `./.github/workflows/aws/ce_assets.sh stamp` to write the new SHA-256s into the template, and commit both.
+3. The `lint-aws-eks` workflow runs `ce_assets.sh check`. It fails if a hash doesn't match its file, or if the version is already published with different contents.
+4. After merging, run the [`aws-eks-assets-release`](../.github/workflows/aws-eks-assets-release.yaml) workflow on `main`. It:
+   1. checks the assets again;
+   2. publishes the deployment image for the template's default `CoderVersion`;
+   3. uploads the release, template last, and verifies the published copies;
+   4. tags the commit `aws-eks/v<version>`;
+   5. unless turned off, lists the default `CoderVersion` on AWS Marketplace with the new release.
+
+   Re-running it for a published, identical release only finishes whatever steps are left.
+
 ## Release flow
 
 On a stable Coder release, `coder/coder` dispatches `coder-release` to [`machine_images.yaml`](../.github/workflows/machine_images.yaml), which:
 
 1. Builds [`codebuild-image/`](./codebuild-image/) and pushes it to ECR Public as `public.ecr.aws/v1u7c9b4/coder-codebuild:X.Y.Z` with [`publish_ce_image.sh`](../.github/workflows/aws/publish_ce_image.sh). The template's CodeBuild job runs `<DeployImageRepository>:<CoderVersion>`, so every Coder version a stack can launch needs its own tag. Tags are immutable: an existing tag is left alone, and `latest` is never written (other projects consume it).
-2. Uploads the four files above to S3 with [`sync_ce_assets.sh`](../.github/workflows/aws/sync_ce_assets.sh). The template is uploaded last, and only if the image for its default `CoderVersion` exists.
-3. Runs [`submit_ce.sh`](../.github/workflows/aws/submit_ce.sh). It checks that the template is publicly readable and that the deployment image for the release exists, pushes `ghcr.io/coder/coder:vX.Y.Z` to the Marketplace ECR repository, and submits an `AddDeliveryOptions` change set. The new version's launch link is a CloudFormation quick-create URL for `coder-ce-cloudformation.yaml` with `CoderVersion` set.
+2. Runs [`submit_ce.sh`](../.github/workflows/aws/submit_ce.sh). It uploads no assets. It checks that:
+   - the current asset release is published and byte-identical to `aws-eks/`;
+   - the deployment image for the release exists;
+   - the new Coder Helm chart renders with the release's Helm values. If it doesn't, publish a new asset release first.
 
-All three steps run with the `publish` environment's OIDC role. That role needs:
+   Then it pushes `ghcr.io/coder/coder:vX.Y.Z` to the Marketplace ECR repository, unless an earlier listing already pushed it, and submits an `AddDeliveryOptions` change set. The launch link is a CloudFormation quick-create URL for `community-edition/v<asset version>/coder-ce-cloudformation.yaml` with `CoderVersion` set. If the listing already has the version title, it does nothing.
 
-- `s3:PutObject` on `arn:aws:s3:::codermktplc-assets/community-edition/coder-ce-*`.
+Both workflows run with the `publish` environment's OIDC role. That role needs:
+
+- `s3:PutObject` on `arn:aws:s3:::codermktplc-assets/community-edition/v*/coder-ce-*` and `arn:aws:s3:::codermktplc-assets/community-edition/test/*`.
+- `aws-marketplace:DescribeEntity` on the CE product, used to skip version titles that already exist, in addition to the existing change set permissions.
 - `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` on `*`.
 - `ecr-public:BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`, `PutImage` and `DescribeImages` on the `coder-codebuild` repository in the account that owns the `v1u7c9b4` registry alias. If that is a different account, the role must be able to reach it.
 
-**Updating defaults:** `CoderVersion` and `KubernetesVersion` in `coder-ce-cloudformation.yaml` default to the latest stable Coder release and the latest EKS Kubernetes version. Marketplace launches pass `CoderVersion` explicitly, so the default only affects direct launches. Before changing the default, publish the deployment image for that version. Tool versions live in [`codebuild-image/Dockerfile`](./codebuild-image/Dockerfile); changes ship with the next Coder version's image.
+The bucket policy for `codermktplc-assets` needs:
+
+- public `s3:GetObject` on `community-edition/v*/coder-ce-*` and `community-edition/test/*`;
+- a `Deny` of `s3:PutObject` on `community-edition/v*` unless `s3:if-none-match` is `*`;
+- a `Deny` of `s3:DeleteObject` and `s3:DeleteObjectVersion` on `community-edition/v*`.
+
+**Updating defaults:** `CoderVersion` and `KubernetesVersion` in `coder-ce-cloudformation.yaml` default to the latest stable Coder release and the latest EKS Kubernetes version when an asset release is made. Marketplace launches pass `CoderVersion` explicitly, so the default only affects direct launches, and changing it is an asset change (a new release). Tool versions live in [`codebuild-image/Dockerfile`](./codebuild-image/Dockerfile); changes ship with the next Coder version's image.
 
 ## Manual publishing
 
@@ -144,11 +180,12 @@ Run these from the repository root with seller-account credentials, for example 
 # Build and push the deployment image for a Coder version (needs docker)
 VERSION=2.39.6 ./.github/workflows/aws/publish_ce_image.sh
 
-# Preview, then upload the assets
+# Check, preview, then upload the asset release
+./.github/workflows/aws/ce_assets.sh check
 DRY_RUN=1 ./.github/workflows/aws/sync_ce_assets.sh
 ./.github/workflows/aws/sync_ce_assets.sh
 
-# Publish a Marketplace version
+# Publish a Marketplace version (needs docker and helm)
 VERSION=2.39.6 \
 PRODUCT_IDENTIFIER=<marketplace-product-id> \
 ECR_ACCOUNT=<ecr-account-id> \
@@ -159,13 +196,13 @@ AWS_DEFAULT_REGION=us-east-1 \
 
 ## Testing a change
 
-Upload to a test prefix and launch the template from there:
+Stamp the hashes (`ce_assets.sh stamp`), then upload to a test root. Test roots under `community-edition/test/` are overwritten on every upload rather than kept immutable:
 
 ```bash
-CE_ASSETS_PREFIX=community-edition/test/ ./.github/workflows/aws/sync_ce_assets.sh
+CE_ASSETS_ROOT=community-edition/test/<name>/ ./.github/workflows/aws/sync_ce_assets.sh
 ```
 
-Then launch <https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/new?stackName=coder-ce-test&templateURL=https://codermktplc-assets.s3.us-east-1.amazonaws.com/community-edition/test/coder-ce-cloudformation.yaml> with `AssetsPrefix` set to `community-edition/test/`.
+Then launch <https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/new?stackName=coder-ce-test&templateURL=https://codermktplc-assets.s3.us-east-1.amazonaws.com/community-edition/test/<name>/v<version>/coder-ce-cloudformation.yaml> with `AssetsPrefix` set to `community-edition/test/<name>/`. The hash check still applies, so a test stack only runs the files its template was stamped with.
 
 Test both stack creation and stack deletion. Also test outside `us-east-1`: the template hard-codes no Availability Zones. Use a new stack: an existing stack can't be updated to the internal NLB.
 

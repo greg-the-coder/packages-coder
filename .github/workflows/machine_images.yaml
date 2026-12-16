@@ -108,15 +108,8 @@ jobs:
           AWS_DEFAULT_REGION: us-east-1
           VERSION: ${{ env.PKR_VAR_coder_version }}
 
-      - name: Sync AWS Marketplace CE assets to S3
-        if: >-
-          github.event.client_payload.release_channel == 'stable'
-          || github.event_name == 'workflow_dispatch'
-        run: ./.github/workflows/aws/sync_ce_assets.sh
-        continue-on-error: true
-        env:
-          AWS_DEFAULT_REGION: us-east-1
-
+      # Lists this Coder version with the current CE asset release. The assets
+      # themselves are released separately (aws-eks-assets-release.yaml).
       - name: Submit image to AWS Marketplace CE
         if: >-
           github.event.client_payload.release_channel == 'stable'

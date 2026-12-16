@@ -157,9 +157,14 @@ Parameters:
     Default: codermktplc-assets
 
   AssetsPrefix:
-    Description: S3 key prefix of the deployment assets, with a trailing slash.
+    Description: >-
+      Root S3 key prefix of the deployment assets, with a trailing slash. The
+      template adds its asset release version (v<version>/) and checks every
+      file's SHA-256, so only this template's files can run.
     Type: String
     Default: community-edition/
+    AllowedPattern: '^([A-Za-z0-9._-]+/)*$'
+    ConstraintDescription: A key prefix ending in a slash, for example community-edition/.
 
   DeploymentTimeoutSeconds:
     Description: How long CloudFormation waits for the deployment job to finish.
@@ -167,6 +172,18 @@ Parameters:
     Default: 3600
     MinValue: 1800
     MaxValue: 7200
+
+Mappings:
+  # The asset release this template belongs to. The CodeBuild job downloads
+  # these files from <AssetsPrefix>v<Version>/ and refuses to run them unless
+  # every SHA-256 matches. Written by .github/workflows/aws/ce_assets.sh stamp;
+  # a published version is immutable, so changing an asset needs a new Version.
+  Release:
+    Assets:
+      Version: "1.0.0"
+      DeployScriptSha256: "a9c9b78667e23f2b890f9c9269276cd41cbd304b7f2d0d415cd96a974b0d61cf"
+      HelmValuesSha256: "310c747880688d50b2443b72bc7106eb24e7b31136f7f9491d5fb01914bab041"
+      StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
 Conditions:
   BedrockAnthropicEnabled: !Equals [!Ref EnableBedrockAnthropic, "true"]
@@ -1084,7 +1101,17 @@ Resources:
           - Name: CODER_CE_ACTION
             Value: deploy
           - Name: ASSETS_BASE_URL
-            Value: !Sub 'https://${AssetsBucketName}.s3.us-east-1.amazonaws.com/${AssetsPrefix}'
+            Value: !Sub
+              - 'https://${AssetsBucketName}.s3.us-east-1.amazonaws.com/${AssetsPrefix}v${Version}/'
+              - Version: !FindInMap [Release, Assets, Version]
+          - Name: ASSETS_VERSION
+            Value: !FindInMap [Release, Assets, Version]
+          - Name: ASSETS_SHA256_DEPLOY_SCRIPT
+            Value: !FindInMap [Release, Assets, DeployScriptSha256]
+          - Name: ASSETS_SHA256_HELM_VALUES
+            Value: !FindInMap [Release, Assets, HelmValuesSha256]
+          - Name: ASSETS_SHA256_STORAGE_CLASS
+            Value: !FindInMap [Release, Assets, StorageClassSha256]
           - Name: STACK_NAME
             Value: !Ref AWS::StackName
           - Name: AWS_PARTITION
@@ -1160,23 +1187,43 @@ Resources:
             build:
               commands:
                 - |
-                  if ! curl -fsSL --retry 5 -o coder-ce-deploy.sh "${ASSETS_BASE_URL}coder-ce-deploy.sh"; then
-                    reason="Could not download ${ASSETS_BASE_URL}coder-ce-deploy.sh"
-                    echo "ERROR: ${reason}"
+                  # Download this template's asset release and check every
+                  # file against the SHA-256 the template pins before running
+                  # anything from it.
+                  fail() {
+                    echo "ERROR: $1"
                     if [ "${CODER_CE_ACTION}" = "deploy" ] && [ -n "${WAIT_HANDLE_URL:-}" ]; then
                       curl -sS -X PUT -H 'Content-Type:' --data-binary \
-                        "$(jq -cn --arg r "$reason" '{Status:"FAILURE",Reason:$r,UniqueId:"coder-ce-deploy",Data:$r}')" \
+                        "$(jq -cn --arg r "$1" '{Status:"FAILURE",Reason:$r,UniqueId:"coder-ce-deploy",Data:$r}')" \
                         "${WAIT_HANDLE_URL}" || true
                     elif [ -n "${CFN_RESPONSE_URL:-}" ]; then
                       curl -sS -X PUT -H 'Content-Type:' --data-binary \
-                        "$(jq -cn --arg r "$reason" --arg s "${CFN_STACK_ID}" --arg q "${CFN_REQUEST_ID}" \
+                        "$(jq -cn --arg r "$1" --arg s "${CFN_STACK_ID}" --arg q "${CFN_REQUEST_ID}" \
                           --arg l "${CFN_LOGICAL_RESOURCE_ID}" --arg p "${CFN_PHYSICAL_RESOURCE_ID}" \
                           '{Status:"FAILED",Reason:$r,StackId:$s,RequestId:$q,LogicalResourceId:$l,PhysicalResourceId:$p}')" \
                         "${CFN_RESPONSE_URL}" || true
                     fi
                     exit 1
+                  }
+                  assets_dir="${PWD}/coder-ce-assets"
+                  mkdir -p "$assets_dir"
+                  for hash in "$ASSETS_SHA256_DEPLOY_SCRIPT" "$ASSETS_SHA256_HELM_VALUES" "$ASSETS_SHA256_STORAGE_CLASS"; do
+                    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] ||
+                      fail "The asset SHA-256 hashes in this template are missing or malformed (asset release ${ASSETS_VERSION}); nothing was run."
+                  done
+                  printf '%s  %s\n' \
+                    "$ASSETS_SHA256_DEPLOY_SCRIPT" coder-ce-deploy.sh \
+                    "$ASSETS_SHA256_HELM_VALUES" coder-ce-helm-values.yaml \
+                    "$ASSETS_SHA256_STORAGE_CLASS" coder-ce-storageclass.yaml \
+                    > "${assets_dir}.sha256"
+                  while read -r _ asset; do
+                    curl -fsSL --retry 5 -o "${assets_dir}/${asset}" "${ASSETS_BASE_URL}${asset}" ||
+                      fail "Could not download ${ASSETS_BASE_URL}${asset}"
+                  done < "${assets_dir}.sha256"
+                  if ! (cd "$assets_dir" && sha256sum --check --strict "${assets_dir}.sha256"); then
+                    fail "Deployment assets at ${ASSETS_BASE_URL} do not match the SHA-256 hashes in this template (asset release ${ASSETS_VERSION}); nothing was run."
                   fi
-                  bash coder-ce-deploy.sh "${CODER_CE_ACTION}"
+                  CODER_CE_ASSETS_DIR="$assets_dir" bash "${assets_dir}/coder-ce-deploy.sh" "${CODER_CE_ACTION}"
       Tags:
         - Key: coder:edition
           Value: community
@@ -1318,6 +1365,9 @@ Resources:
       # job, which upgrades Coder with Helm. So does changing which Coder
       # Agents providers are enabled.
       CoderVersion: !Ref CoderVersion
+      # Updating the stack to a template from a newer asset release also
+      # re-runs the deployment job with the new assets.
+      AssetsVersion: !FindInMap [Release, Assets, Version]
       EnableBedrockAnthropic: !Ref EnableBedrockAnthropic
       EnableBedrockOpenAI: !Ref EnableBedrockOpenAI
 
@@ -1333,6 +1383,10 @@ Resources:
       Count: 1
 
 Outputs:
+  AssetsVersion:
+    Description: Version of the deployment asset release this template runs
+    Value: !FindInMap [Release, Assets, Version]
+
   CoderURL:
     Description: Coder URL
     Value: !Sub 'https://${CoderCloudFrontDistribution.DomainName}'

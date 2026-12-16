@@ -41,5 +41,10 @@ jobs:
           helm template coder coder-v2/coder --version "${version}" --namespace coder \
             --values aws-eks/coder-ce-helm-values.yaml > /dev/null
 
+      - name: Check asset hashes and immutability
+        # The template's SHA-256s must match aws-eks/, and an asset release
+        # that is already published must not change.
+        run: ./.github/workflows/aws/ce_assets.sh check
+
       - name: Dry-run S3 sync
         run: DRY_RUN=1 ./.github/workflows/aws/sync_ce_assets.sh

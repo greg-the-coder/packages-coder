@@ -26,9 +26,11 @@
 #   CODER_SERVER_ROLE_ARN, CODER_WORKSPACE_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN,
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
 #   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
-#   CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN, ASSETS_BASE_URL,
+#   CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN, ASSETS_VERSION,
 #   PRESERVED_SECURITY_GROUP_IDS, ENABLE_BEDROCK_ANTHROPIC, ENABLE_BEDROCK_OPENAI
 #   (* injected from Secrets Manager)
+# Set by the buildspec, after it checked every asset's SHA-256:
+#   CODER_CE_ASSETS_DIR  directory holding this script and the other assets
 # Set by the trigger function per request:
 #   deploy:   WAIT_HANDLE_URL
 #   teardown: CFN_RESPONSE_URL, CFN_STACK_ID, CFN_REQUEST_ID,
@@ -163,8 +165,14 @@ update_kubeconfig() {
   aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" > /dev/null
 }
 
+# Copy an asset from the directory the buildspec verified against the
+# template's SHA-256 hashes. Assets are never downloaded here.
 download_asset() {
-  curl -fsSL --retry 5 -o "${WORKDIR}/$1" "${ASSETS_BASE_URL}$1"
+  if [ ! -f "${CODER_CE_ASSETS_DIR:-}/$1" ]; then
+    echo "ERROR: $1 is not in CODER_CE_ASSETS_DIR (${CODER_CE_ASSETS_DIR:-unset})." >&2
+    return 1
+  fi
+  cp "${CODER_CE_ASSETS_DIR}/$1" "${WORKDIR}/$1"
 }
 
 start_port_forward() {
@@ -204,6 +212,7 @@ metadata:
   tags:
     coder:edition: community
     coder:stack: ${STACK_NAME}
+    coder:assets-version: "${ASSETS_VERSION:-unknown}"
 autoModeConfig:
   enabled: true
 vpc:
@@ -948,7 +957,7 @@ deploy() {
     PRIVATE_SUBNET_1 PRIVATE_SUBNET_1_AZ PRIVATE_SUBNET_2 PRIVATE_SUBNET_2_AZ \
     KMS_KEY_ARN CODER_SERVER_ROLE_ARN CODER_WORKSPACE_ROLE_ARN DB_HOST DB_PORT DB_NAME \
     DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
-    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN ASSETS_BASE_URL
+    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN CODER_CE_ASSETS_DIR
 
   create_cluster
   update_kubeconfig
