@@ -1,0 +1,110 @@
+name: aws-eks-assets-release
+
+# Publishes an asset release of the Coder Community Edition (AWS Marketplace,
+# EKS) deployment assets in aws-eks/: the template and the files it runs, at
+# s3://codermktplc-assets/community-edition/v<version>/, where <version> is
+# Mappings.Release.Assets.Version in aws-eks/coder-ce-cloudformation.yaml.
+# Published releases are immutable; to change an asset, bump the version and
+# run .github/workflows/aws/ce_assets.sh stamp in the same PR.
+#
+# Optionally it then lists the template's default CoderVersion on AWS
+# Marketplace with the new asset release. Coder releases
+# (machine_images.yaml) list new Coder versions with the current asset
+# release and never upload assets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      submit_marketplace:
+        description: "Also list the template's default CoderVersion on AWS Marketplace with this asset release"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: aws-eks-assets-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    name: release
+    # The AWS publish role trusts only this environment, which only main may use.
+    environment: publish
+    permissions:
+      contents: write # create the aws-eks/v<version> tag
+      id-token: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read the asset release version
+        id: version
+        run: |
+          version="$(./.github/workflows/aws/ce_assets.sh version)"
+          coder_version="$(awk '/^  CoderVersion:/{p=1;next} p&&/^    Default:/{gsub(/[^0-9.]/,"",$2);print $2;exit}' aws-eks/coder-ce-cloudformation.yaml)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "coder_version=${coder_version}" >> "$GITHUB_OUTPUT"
+          echo "Asset release ${version} (default CoderVersion ${coder_version})"
+
+      - name: Check the assets
+        run: ./.github/workflows/aws/ce_assets.sh check
+
+      - name: Report whether the release is new
+        # Re-running for a published release is safe: ce_assets.sh check above
+        # proved it is identical, the upload skips identical files, and the
+        # tag and Marketplace steps skip what already exists.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$(./.github/workflows/aws/ce_assets.sh status)" = "published" ]; then
+            echo "::notice::Asset release ${VERSION} is already published and identical; finishing any remaining steps."
+          fi
+
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          role-session-name: coder-packages-assets-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: us-east-1
+
+      - name: Publish the deployment image for the default CoderVersion
+        run: ./.github/workflows/aws/publish_ce_image.sh
+        env:
+          VERSION: ${{ steps.version.outputs.coder_version }}
+
+      - name: Upload the asset release to S3
+        run: ./.github/workflows/aws/sync_ce_assets.sh
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+
+      - name: Tag the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: aws-eks/v${{ steps.version.outputs.version }}
+        run: |
+          if existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha 2> /dev/null)"; then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag ${TAG} already points at ${existing}, not ${GITHUB_SHA}."
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists."
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" > /dev/null
+            echo "Created tag ${TAG}."
+          fi
+
+      - name: List on AWS Marketplace
+        if: inputs.submit_marketplace
+        run: ./.github/workflows/aws/submit_ce.sh
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          ECR_ACCOUNT: ${{ secrets.ECR_ACCOUNT }}
+          ECR_REPO: ${{ secrets.ECR_REPO }}
+          VERSION: ${{ steps.version.outputs.coder_version }}
+          PRODUCT_IDENTIFIER: ${{ secrets.AWS_CE_PRODUCT_IDENTIFIER }}
