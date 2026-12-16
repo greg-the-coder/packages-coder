@@ -181,7 +181,7 @@ Mappings:
   Release:
     Assets:
       Version: "1.0.0"
-      DeployScriptSha256: "a9c9b78667e23f2b890f9c9269276cd41cbd304b7f2d0d415cd96a974b0d61cf"
+      DeployScriptSha256: "b1670c08b35379fd97097c9bc1d23682a6f48679f8203eb7cedc1c4a161cc374"
       HelmValuesSha256: "310c747880688d50b2443b72bc7106eb24e7b31136f7f9491d5fb01914bab041"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
@@ -248,6 +248,10 @@ Resources:
               HTTPPort: 80
               HTTPSPort: 443
               OriginProtocolPolicy: http-only
+              # Unused with http-only, but the CloudFront API requires it;
+              # coder-ce-deploy.sh restores the same value on teardown.
+              OriginSSLProtocols:
+                - TLSv1.2
               OriginReadTimeout: 120
               OriginKeepaliveTimeout: 30
         DefaultCacheBehavior:

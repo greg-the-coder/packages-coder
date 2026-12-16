@@ -1079,6 +1079,7 @@ detach_cloudfront_origin() {
     --argjson r "$ORIGIN_READ_TIMEOUT" --argjson k "$ORIGIN_KEEPALIVE_TIMEOUT" \
     '.DistributionConfig | .Origins.Items[0] |= (del(.VpcOriginConfig) | .DomainName = $h
       | .CustomOriginConfig = {HTTPPort: 80, HTTPSPort: 443, OriginProtocolPolicy: "http-only",
+          OriginSslProtocols: {Quantity: 1, Items: ["TLSv1.2"]},
           OriginReadTimeout: $r, OriginKeepaliveTimeout: $k})' \
     <<< "$config" > "${WORKDIR}/distribution-config.json"
   aws cloudfront update-distribution --id "$CLOUDFRONT_DISTRIBUTION_ID" \
