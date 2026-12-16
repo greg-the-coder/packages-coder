@@ -32,15 +32,24 @@ Marketplace versions published before these files existed launch `community-edit
    5. Restricts the NLB to CloudFront's origin-facing IP ranges.
    6. Creates the first admin over a port-forward, before the deployment is reachable.
    7. Configures the Coder Agents providers and models that `EnableBedrockAnthropic` and `EnableBedrockOpenAI` turn on.
-   8. Points CloudFront at the NLB.
+   8. Creates a CloudFront VPC origin for the NLB and points CloudFront at it.
    9. Checks `/api/v2/buildinfo` through CloudFront.
    10. Signals the stack. Any failure signals the stack immediately.
 3. **Stack deletion** runs `coder-ce-deploy.sh teardown` before the network is deleted:
-   1. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes.
-   2. Deletes the EKS cluster and leftover security groups.
-   3. Answers CloudFormation's Delete request.
+   1. Points CloudFront back at its placeholder origin.
+   2. Uninstalls Coder and deletes the load balancer, both namespaces and their volumes.
+   3. Deletes the EKS cluster, the CloudFront VPC origin and leftover security groups.
+   4. Answers CloudFormation's Delete request.
 
    Aurora is kept as a final snapshot. The CloudFront log bucket is retained, and its logs expire after 90 days.
+
+### Network
+
+- The Coder NLB is internal. It sits in the two private subnets and has no public IP addresses. CloudFront reaches it through a [CloudFront VPC origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) named `<cluster>-<region>`, so the NLB can't be reached directly from the internet.
+- The NLB's security group allows only the `com.amazonaws.global.cloudfront.origin-facing` ranges, which is the rule CloudFront documents for VPC origins. The deployment job copies the ranges into `loadBalancerSourceRanges`, so a re-run picks up changes to the list.
+- The subnets use the first two Availability Zones, by name, that both EKS and CloudFront VPC origins support. The `AvailabilityZones` custom resource skips zone IDs `use1-az3`, `usw1-az2`, `apne1-az3` and `cac1-az3`.
+- CloudFront creates the `AWSServiceRoleForCloudFrontVPCOrigin` service-linked role the first time an account uses VPC origins.
+- Stacks created before the NLB became internal must be deleted and recreated: the load balancer scheme and the subnets' Availability Zones both changed.
 
 ### Kubernetes namespaces
 
@@ -70,10 +79,11 @@ Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents
 
 | Role | Used by | Permissions |
 | --- | --- | --- |
-| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, `/coder-ce/<cluster>/*` SSM parameters, and passing the two pod roles |
+| `CoderDeployRole` | CodeBuild job | eksctl's [documented minimum](https://eksctl.io/usage/minimum-iam-policies/), scoped to `eksctl-<cluster>-*` stacks and roles and this cluster, plus this stack's secrets, KMS key, CloudFront distribution, CloudFront VPC origins tagged `coder:stack=<stack name>`, `/coder-ce/<cluster>/*` SSM parameters, and passing the two pod roles |
 | `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster. When enabled, invoking the Coder Agents models above on Bedrock and subscribing to their Marketplace products |
 | `CoderWorkspaceRole` | Workspace pods (EKS Pod Identity, `coder-ws/coder-ws` service account only) | None. Attach policies to the `CoderWorkspaceRoleArn` output to give workspaces AWS access |
 | `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project |
+| `AvailabilityZoneSelectorRole` | Availability Zone selector Lambda | `ec2:DescribeAvailabilityZones` |
 
 ### Operating a stack
 
@@ -129,7 +139,7 @@ CE_ASSETS_PREFIX=community-edition/test/ ./.github/workflows/aws/sync_ce_assets.
 
 Then launch <https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/new?stackName=coder-ce-test&templateURL=https://codermktplc-assets.s3.us-east-1.amazonaws.com/community-edition/test/coder-ce-cloudformation.yaml> with `AssetsPrefix` set to `community-edition/test/`.
 
-Test both stack creation and stack deletion. Also test outside `us-east-1`: the template hard-codes no Availability Zones.
+Test both stack creation and stack deletion. Also test outside `us-east-1`: the template hard-codes no Availability Zones. Use a new stack: an existing stack can't be updated to the internal NLB.
 
 ## Seller account setup (one time)
 

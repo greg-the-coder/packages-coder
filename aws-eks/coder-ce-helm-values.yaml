@@ -7,6 +7,7 @@
 #   CODER_CE_AWS_REGION           stack Region (used to sign RDS IAM auth tokens)
 #   CODER_CE_CLUSTER_NAME         EKS cluster name (load balancer tags)
 #   CODER_CE_WORKSPACE_NAMESPACE  namespace for workspaces (coder-ws)
+#   CODER_CE_LB_SUBNETS           the stack's two private subnet IDs
 
 coder:
   env:
@@ -61,14 +62,17 @@ coder:
   service:
     enable: true
     type: LoadBalancer
-    # EKS Auto Mode load balancing. coder-ce-deploy.sh also sets
-    # spec.loadBalancerSourceRanges to the CloudFront origin-facing ranges so
-    # the NLB only accepts traffic from CloudFront.
+    # EKS Auto Mode load balancing. The NLB is internal, in the private
+    # subnets, and has no public IP addresses: CloudFront reaches it through a
+    # CloudFront VPC origin that coder-ce-deploy.sh creates. The script also
+    # sets spec.loadBalancerSourceRanges to the CloudFront origin-facing
+    # ranges (the security group rule CloudFront documents for VPC origins).
     loadBalancerClass: eks.amazonaws.com/nlb
     sessionAffinity: None
     externalTrafficPolicy: Local
     annotations:
-      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+      service.beta.kubernetes.io/aws-load-balancer-subnets: "CODER_CE_LB_SUBNETS"
       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
       service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "deregistration_delay.timeout_seconds=60"
       service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=CODER_CE_CLUSTER_NAME-coder-nlb,coder:edition=community"
