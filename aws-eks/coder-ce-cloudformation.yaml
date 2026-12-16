@@ -29,6 +29,7 @@ Metadata:
         Parameters:
           - DatabaseName
           - DatabaseMasterUsername
+          - DatabaseMaxCapacity
       - Label:
           default: Advanced
         Parameters:
@@ -36,6 +37,7 @@ Metadata:
           - AssetsBucketName
           - AssetsPrefix
           - DeploymentTimeoutSeconds
+          - LogRetentionInDays
     ParameterLabels:
       CoderVersion:
         default: Coder version
@@ -57,6 +59,8 @@ Metadata:
         default: Database name
       DatabaseMasterUsername:
         default: Database master username
+      DatabaseMaxCapacity:
+        default: Database maximum capacity (ACUs)
       DeployImageRepository:
         default: Deployment image repository
       AssetsBucketName:
@@ -65,6 +69,8 @@ Metadata:
         default: Assets prefix
       DeploymentTimeoutSeconds:
         default: Deployment timeout (seconds)
+      LogRetentionInDays:
+        default: Log retention (days)
 
 Parameters:
   CoderVersion:
@@ -142,6 +148,14 @@ Parameters:
     Default: coder
     AllowedPattern: '^[a-z][a-z0-9_]{0,15}$'
 
+  DatabaseMaxCapacity:
+    Description: >-
+      Maximum Aurora Serverless v2 capacity in ACUs (1 ACU is about 2 GiB of
+      memory). The minimum is 0.5. Raise it with a stack update as usage grows.
+    Type: Number
+    Default: 16
+    AllowedValues: [4, 8, 16, 32, 64, 128]
+
   DeployImageRepository:
     Description: >-
       Container image repository for the CodeBuild deployment job (built from
@@ -173,6 +187,14 @@ Parameters:
     MinValue: 1800
     MaxValue: 7200
 
+  LogRetentionInDays:
+    Description: >-
+      How long CloudWatch Logs keeps the EKS control plane, CodeBuild and Lambda
+      logs of this stack. The log groups are deleted with the stack.
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
 Mappings:
   # The asset release this template belongs to. The CodeBuild job downloads
   # these files from <AssetsPrefix>v<Version>/ and refuses to run them unless
@@ -180,12 +202,13 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.0"
-      DeployScriptSha256: "b1670c08b35379fd97097c9bc1d23682a6f48679f8203eb7cedc1c4a161cc374"
-      HelmValuesSha256: "310c747880688d50b2443b72bc7106eb24e7b31136f7f9491d5fb01914bab041"
+      Version: "2.0.0"
+      DeployScriptSha256: "75fb60d595490d2f49a5efa9a14c90da0c865a2e50bd4882217fb30149d18f29"
+      HelmValuesSha256: "2133856bfa40d8bb38544d359044f25f9331390e1cf09495cc3d8ae48474a737"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
 Conditions:
+  IsAWSPartition: !Equals [!Ref AWS::Partition, aws]
   BedrockAnthropicEnabled: !Equals [!Ref EnableBedrockAnthropic, "true"]
   BedrockOpenAIEnabled: !Equals [!Ref EnableBedrockOpenAI, "true"]
 
@@ -335,7 +358,8 @@ Resources:
   # Used only by the CodeBuild deployment job: creates and deletes the EKS
   # cluster (eksctl), installs Coder, and updates CloudFront. Scoped to the
   # permissions in eksctl's documented minimum IAM policies plus this stack's
-  # resources.
+  # resources. It has no IAM write permissions: the EKS cluster and node roles
+  # below are created by CloudFormation, and eksctl only passes them to EKS.
   CoderDeployRole:
     Type: AWS::IAM::Role
     Properties:
@@ -360,10 +384,9 @@ Resources:
               - Sid: BuildLogs
                 Effect: Allow
                 Action:
-                  - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${EKSClusterName}-deploy*'
+                Resource: !GetAtt CoderDeployLogGroup.Arn
               - Sid: EksctlCloudFormation
                 Effect: Allow
                 Action: cloudformation:*
@@ -398,41 +421,20 @@ Resources:
                   - eks:ListClusters
                   - eks:ListAccessPolicies
                 Resource: '*'
-              - Sid: EksctlIam
+              # eksctl creates the cluster with the two roles CloudFormation
+              # made (iam.serviceRoleARN, autoModeConfig.nodeRoleARN); it
+              # doesn't create, change or attach policies to any IAM role.
+              - Sid: PassEksRoles
                 Effect: Allow
                 Action:
-                  - iam:CreateInstanceProfile
-                  - iam:DeleteInstanceProfile
-                  - iam:GetInstanceProfile
-                  - iam:RemoveRoleFromInstanceProfile
-                  - iam:AddRoleToInstanceProfile
-                  - iam:ListInstanceProfilesForRole
                   - iam:GetRole
-                  - iam:CreateRole
-                  - iam:DeleteRole
-                  - iam:TagRole
-                  - iam:UntagRole
-                  - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
-                  - iam:PutRolePolicy
-                  - iam:DeleteRolePolicy
-                  - iam:GetRolePolicy
-                  - iam:ListAttachedRolePolicies
-                  - iam:ListRolePolicies
-                  - iam:UpdateAssumeRolePolicy
                   - iam:PassRole
                 Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/eksctl-${EKSClusterName}-*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/eksctl-${EKSClusterName}-*'
-              - Sid: EksctlIamPolicies
-                Effect: Allow
-                Action:
-                  - iam:CreatePolicy
-                  - iam:DeletePolicy
-                  - iam:GetPolicy
-                  - iam:ListPolicyVersions
-                  - iam:TagPolicy
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/eksctl-${EKSClusterName}-*'
+                  - !GetAtt CoderEksClusterRole.Arn
+                  - !GetAtt CoderEksNodeRole.Arn
+                Condition:
+                  StringEqualsIfExists:
+                    iam:PassedToService: eks.amazonaws.com
               - Sid: EksctlIamRead
                 Effect: Allow
                 Action:
@@ -478,9 +480,11 @@ Resources:
                   - ssm:DeleteParameter
                   - ssm:DeleteParameters
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/coder-ce/${EKSClusterName}/*'
-              - Sid: EksctlLogs
+              - Sid: EksLogs
                 Effect: Allow
-                Action: logs:PutRetentionPolicy
+                Action:
+                  - logs:PutRetentionPolicy
+                  - logs:DeleteLogGroup
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/${EKSClusterName}/*'
               - Sid: Kms
                 Effect: Allow
@@ -682,6 +686,109 @@ Resources:
         - Key: coder:stack
           Value: !Ref AWS::StackName
 
+  # EKS cluster IAM role for EKS Auto Mode, with the managed policies eksctl
+  # would attach to the role it creates itself (eksctl v0.234.0,
+  # pkg/cfn/builder/iam.go and auto_mode.go). Created here so the deployment
+  # job needs no IAM write permissions. CoderDeployTrigger depends on it, so
+  # it outlives the teardown that deletes the cluster.
+  CoderEksClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) EKS cluster role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSVPCResourceController'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSComputePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSBlockStoragePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSLoadBalancingPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSNetworkingPolicy'
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  # Node IAM role for EKS Auto Mode nodes, with the managed policies of
+  # eksctl's auto-mode-node-role.yaml.
+  CoderEksNodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Coder Community Edition (${EKSClusterName}) EKS Auto Mode node role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly'
+        - !If
+          - IsAWSPartition
+          - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonElasticContainerRegistryPublicReadOnly'
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  ################## Logs #####################
+
+  # Every log group the stack writes to has a retention period and is deleted
+  # with the stack. The names include the stack name, so a log group left
+  # behind by an older stack can't block creating a new one. The EKS control
+  # plane group (/aws/eks/<cluster>/cluster) is created by EKS; the
+  # deployment job sets its retention and deletes it after the cluster.
+  CoderDeployLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${AWS::StackName}-deploy'
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  CoderDeployTriggerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-deploy-trigger'
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
+  AvailabilityZoneSelectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-az-selector'
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: coder:edition
+          Value: community
+        - Key: coder:stack
+          Value: !Ref AWS::StackName
+
   ################## VPC #####################
 
   CoderVPC:
@@ -752,6 +859,8 @@ Resources:
       Role: !GetAtt AvailabilityZoneSelectorRole.Arn
       Runtime: python3.13
       Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref AvailabilityZoneSelectorLogGroup
       Code:
         ZipFile: |
           import json
@@ -1061,7 +1170,7 @@ Resources:
       CopyTagsToSnapshot: true
       ServerlessV2ScalingConfiguration:
         MinCapacity: 0.5
-        MaxCapacity: 128.0
+        MaxCapacity: !Ref DatabaseMaxCapacity
       Tags:
         - Key: coder:edition
           Value: community
@@ -1095,7 +1204,7 @@ Resources:
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
-          GroupName: !Sub '/aws/codebuild/${EKSClusterName}-deploy'
+          GroupName: !Ref CoderDeployLogGroup
       Environment:
         Type: LINUX_CONTAINER
         ComputeType: BUILD_GENERAL1_SMALL
@@ -1138,6 +1247,12 @@ Resources:
             Value: !GetAtt CoderServerRole.Arn
           - Name: CODER_WORKSPACE_ROLE_ARN
             Value: !GetAtt CoderWorkspaceRole.Arn
+          - Name: EKS_CLUSTER_ROLE_ARN
+            Value: !GetAtt CoderEksClusterRole.Arn
+          - Name: EKS_NODE_ROLE_ARN
+            Value: !GetAtt CoderEksNodeRole.Arn
+          - Name: LOG_RETENTION_DAYS
+            Value: !Ref LogRetentionInDays
           - Name: VPC_ID
             Value: !Ref CoderVPC
           - Name: PUBLIC_SUBNET_1
@@ -1274,6 +1389,8 @@ Resources:
       Role: !GetAtt CoderDeployTriggerRole.Arn
       Runtime: python3.13
       Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref CoderDeployTriggerLogGroup
       ReservedConcurrentExecutions: 5
       Code:
         ZipFile: |
@@ -1360,6 +1477,8 @@ Resources:
       - PrivateSubnet1RouteTableAssociation
       - PrivateSubnet2RouteTableAssociation
       - CoderAuroraInstance
+      - CoderEksClusterRole
+      - CoderEksNodeRole
     Properties:
       ServiceToken: !GetAtt CoderDeployTriggerFunction.Arn
       ServiceTimeout: 3600
