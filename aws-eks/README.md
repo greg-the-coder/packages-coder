@@ -51,7 +51,10 @@ Marketplace versions published before these files existed launch `community-edit
 
 ### Logs
 
-`LogRetentionInDays` (default 30) sets the retention of the CodeBuild job's log group (`/aws/codebuild/<stack>-deploy`), both Lambda log groups (`/aws/lambda/<stack>-deploy-trigger`, `/aws/lambda/<stack>-az-selector`) and the EKS control plane log group (`/aws/eks/<cluster>/cluster`, all log types). The deployment job applies it to the EKS log group on every run, so a stack update changes it too.
+`LogRetentionInDays` (default 30) sets the retention of the CodeBuild job's log group (the `DeploymentLogs` output), both Lambda log groups and the EKS control plane log group (`/aws/eks/<cluster>/cluster`, all log types). The deployment job applies it to the EKS log group on every run, so a stack update changes it too.
+
+- CloudFormation names the CodeBuild and Lambda log groups (`<stack>-<logical ID>-<suffix>`), so a log group left behind by an earlier stack with the same name can't block creating a new stack.
+- The job and the functions can write only to their own log group and can't create log groups, so nothing recreates a group without retention after the stack deletes it.
 
 ### Network
 
@@ -122,8 +125,8 @@ Two parameters, both on by default, add Amazon Bedrock providers to Coder Agents
 | `CoderEksNodeRole` | EKS Auto Mode nodes | `AmazonEKSWorkerNodeMinimalPolicy`, `AmazonEC2ContainerRegistryPullOnly`, and (in the `aws` partition) `AmazonElasticContainerRegistryPublicReadOnly` |
 | `CoderServerRole` | coderd pod (EKS Pod Identity, `coder/coder` service account only) | `rds-db:connect` as `coder_iam` on this Aurora cluster. When enabled, invoking the Coder Agents models above on Bedrock and subscribing to their Marketplace products |
 | `CoderWorkspaceRole` | Workspace pods (EKS Pod Identity, `coder-ws/coder-ws` service account only) | None. Attach policies to the `CoderWorkspaceRoleArn` output to give workspaces AWS access |
-| `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project |
-| `AvailabilityZoneSelectorRole` | Availability Zone selector Lambda | `ec2:DescribeAvailabilityZones` |
+| `CoderDeployTriggerRole` | Trigger Lambda | Start, stop and list builds of this CodeBuild project; write to its own log group |
+| `AvailabilityZoneSelectorRole` | Availability Zone selector Lambda | `ec2:DescribeAvailabilityZones`; write to its own log group |
 
 ### Operating a stack
 
@@ -141,6 +144,7 @@ The four `coder-ce-*` files above are versioned together as an **asset release**
 | `1.0.0` | First release, used to test the release versioning and SHA-256 integrity checks | |
 | `1.0.1` | CloudFormation owns the EKS cluster and node roles, and the deployment job has no IAM write permissions. `coder_iam` owns the Coder database instead of being a member of the master user. New `DatabaseMaxCapacity` and `LogRetentionInDays` parameters. coderd fixed at 1 vCPU and 2 GiB on `large` control-plane nodes | Recreate test stacks made with `1.0.0` instead of updating them: an updated cluster would keep the IAM roles eksctl created, which the new deployment job can't delete on teardown |
 | `1.0.2` | Fixes `1.0.1` deployments failing with `AccessDenied` on `iam:PassRole` for the EKS node role: the deployment role may pass the EKS cluster and node roles to EKS and EC2 | Stack update from `1.0.1`. A `1.0.1` stack that failed to create must be deleted and created again |
+| `1.0.3` | CloudFormation generates the CodeBuild and Lambda log group names (the `DeploymentLogs` output now shows the job's real log group), and the Lambda roles lose `AWSLambdaBasicExecutionRole` (they can write only to their own log group). Fixes creating a stack failing at once because a log group of an earlier stack with the same name still exists | Stack update: the log groups are replaced, and their old logs are deleted |
 
 - **The template is the trust anchor.** `Mappings.Release.Assets` in `coder-ce-cloudformation.yaml` holds the release `Version` and a SHA-256 for each of the other three files. The CodeBuild job downloads them from `<AssetsPrefix>v<Version>/` and checks every hash with `sha256sum --check --strict` before running anything. A missing or changed file fails the deployment, or the stack deletion, and nothing is executed. `coder-ce-deploy.sh` only reads those verified copies and downloads no assets itself.
 - **The version is part of the template, not a parameter.** `AssetsPrefix` is only the root (`community-edition/`). A stack update that keeps the previous parameter values still runs the new template's files, and no parameter can pair a template with files from another release.
