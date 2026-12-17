@@ -33,7 +33,8 @@
 # Set by the buildspec, after it checked every asset's SHA-256:
 #   CODER_CE_ASSETS_DIR  directory holding this script and the other assets
 # Set by the trigger function per request:
-#   deploy:   WAIT_HANDLE_URL
+#   deploy:   WAIT_HANDLE_URL (stack create), or the teardown variables below
+#             (stack update)
 #   teardown: CFN_RESPONSE_URL, CFN_STACK_ID, CFN_REQUEST_ID,
 #             CFN_LOGICAL_RESOURCE_ID, CFN_PHYSICAL_RESOURCE_ID
 # ---------------------------------------------------------------------------
@@ -139,10 +140,14 @@ on_exit() {
   stop_port_forward
   case "$ACTION" in
     deploy)
+      # A stack create waits on the wait condition; a stack update waits on
+      # the trigger's custom resource response (CFN_RESPONSE_URL).
       if [ "$rc" -eq 0 ]; then
         signal_wait_condition SUCCESS "Coder is available at https://${CLOUDFRONT_DOMAIN}"
+        send_cfn_response SUCCESS "Coder is available at https://${CLOUDFRONT_DOMAIN}"
       else
         signal_wait_condition FAILURE "Coder deployment failed. $(build_log_hint)"
+        send_cfn_response FAILED "Coder deployment failed. $(build_log_hint)"
       fi
       ;;
     teardown)
@@ -572,13 +577,21 @@ associate_pod_roles() {
 
 # Create the passwordless coder_iam database role for coderd and make it the
 # owner of the Coder database, so coderd never holds the master's privileges.
-# The master is granted coder_iam because PostgreSQL 16 only lets it hand the
-# database over to a role it can SET ROLE to. CONNECT on the postgres and
-# template1 databases is revoked from PUBLIC, so coder_iam can only reach its
-# own database; on Aurora template1 may belong to rdsadmin, so that step only
-# warns. CodeBuild runs outside the VPC and cannot reach Aurora, so an
-# in-cluster Job runs psql with the RDS-managed master credential, which is
-# removed again afterwards.
+# PostgreSQL 16 only lets the master hand the database over to a role it can
+# SET ROLE to, so the master is a member of coder_iam for that one
+# transaction, and never inherits from it. That matters because coder_iam
+# holds rds_iam: a master that inherited rds_iam would have to use IAM
+# authentication, and its password, which this Job uses, would stop working.
+# CONNECT on the postgres and template1 databases is revoked from PUBLIC, so
+# coder_iam can only reach its own database; on Aurora template1 may belong
+# to rdsadmin, so that step only warns. CodeBuild runs outside the VPC and
+# cannot reach Aurora, so an in-cluster Job runs psql with the RDS-managed
+# master credential, which is removed again afterwards.
+#
+# Asset releases 1.0.1 and 1.0.2 left the master inheriting rds_iam, so on
+# those stacks the master password no longer works and the Job fails. If the
+# database was bootstrapped before (the coder-db-url secret exists), that
+# failure only warns, so updates of those stacks still work.
 bootstrap_database() {
   local job="coder-db-bootstrap" i succeeded failed
 
@@ -630,10 +643,11 @@ spec:
               if [ "\$(psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = '\${IAM_USER}'")" != "1" ]; then
                 psql -v ON_ERROR_STOP=1 -c "CREATE ROLE \"\${IAM_USER}\" WITH LOGIN;"
               fi
-              psql -v ON_ERROR_STOP=1 \\
-                -c "GRANT rds_iam TO \"\${IAM_USER}\";" \\
-                -c "GRANT \"\${IAM_USER}\" TO \"\${PGUSER}\";" \\
-                -c "ALTER DATABASE \"\${PGDATABASE}\" OWNER TO \"\${IAM_USER}\";"
+              psql -v ON_ERROR_STOP=1 --single-transaction \\
+                -c "GRANT \"\${IAM_USER}\" TO \"\${PGUSER}\" WITH INHERIT FALSE, SET TRUE;" \\
+                -c "ALTER DATABASE \"\${PGDATABASE}\" OWNER TO \"\${IAM_USER}\";" \\
+                -c "REVOKE \"\${IAM_USER}\" FROM \"\${PGUSER}\";" \\
+                -c "GRANT rds_iam TO \"\${IAM_USER}\";"
               for db in postgres template1; do
                 if [ "\$db" = "\$PGDATABASE" ]; then continue; fi
                 psql -v ON_ERROR_STOP=1 \\
@@ -655,6 +669,11 @@ EOF
   kubectl -n "$NAMESPACE" logs "job/${job}" || true
   kubectl -n "$NAMESPACE" delete secret "$job" --ignore-not-found > /dev/null
   if [ "${succeeded:-0}" -lt 1 ]; then
+    if kubectl -n "$NAMESPACE" get secret coder-db-url > /dev/null 2>&1; then
+      warn "the database bootstrap Job did not succeed. The database was bootstrapped before, so the deployment continues with that setup. If the log shows 'PAM authentication failed', the stack was created with asset release 1.0.1 or 1.0.2; see the README."
+      kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found > /dev/null
+      return 0
+    fi
     echo "ERROR: the database bootstrap Job did not succeed." >&2
     return 1
   fi

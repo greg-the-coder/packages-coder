@@ -202,8 +202,8 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.2"
-      DeployScriptSha256: "75fb60d595490d2f49a5efa9a14c90da0c865a2e50bd4882217fb30149d18f29"
+      Version: "1.0.3"
+      DeployScriptSha256: "e9a555cc5bb9fe9f2c0c617940e5d2ee766d8cb76fd9aa58d77b407d6e920a2f"
       HelmValuesSha256: "2133856bfa40d8bb38544d359044f25f9331390e1cf09495cc3d8ae48474a737"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
@@ -749,16 +749,17 @@ Resources:
   ################## Logs #####################
 
   # Every log group the stack writes to has a retention period and is deleted
-  # with the stack. The names include the stack name, so a log group left
-  # behind by an older stack can't block creating a new one. The EKS control
-  # plane group (/aws/eks/<cluster>/cluster) is created by EKS; the
-  # deployment job sets its retention and deletes it after the cluster.
+  # with the stack. CloudFormation generates the names, so a log group left
+  # behind by an earlier stack of the same name can't block creating a new
+  # one. Only the job and functions that log to a group can write to it, and
+  # none of them can create log groups. The EKS control plane group
+  # (/aws/eks/<cluster>/cluster) is created by EKS; the deployment job sets
+  # its retention and deletes it after the cluster.
   CoderDeployLogGroup:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
-      LogGroupName: !Sub '/aws/codebuild/${AWS::StackName}-deploy'
       RetentionInDays: !Ref LogRetentionInDays
       Tags:
         - Key: coder:edition
@@ -771,7 +772,6 @@ Resources:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
-      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-deploy-trigger'
       RetentionInDays: !Ref LogRetentionInDays
       Tags:
         - Key: coder:edition
@@ -784,7 +784,6 @@ Resources:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
-      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-az-selector'
       RetentionInDays: !Ref LogRetentionInDays
       Tags:
         - Key: coder:edition
@@ -840,9 +839,16 @@ Resources:
             Principal:
               Service: lambda.amazonaws.com
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
       Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt AvailabilityZoneSelectorLogGroup.Arn
         - PolicyName: describe-availability-zones
           PolicyDocument:
             Version: '2012-10-17'
@@ -1306,19 +1312,21 @@ Resources:
           env:
             shell: bash
           phases:
-            build:
+            pre_build:
               commands:
                 - |
                   # Download this template's asset release and check every
-                  # file against the SHA-256 the template pins before running
-                  # anything from it.
+                  # file against the SHA-256 the template pins. A failure
+                  # here skips the build phase, so nothing from the release
+                  # runs.
                   fail() {
                     echo "ERROR: $1"
                     if [ "${CODER_CE_ACTION}" = "deploy" ] && [ -n "${WAIT_HANDLE_URL:-}" ]; then
                       curl -sS -X PUT -H 'Content-Type:' --data-binary \
                         "$(jq -cn --arg r "$1" '{Status:"FAILURE",Reason:$r,UniqueId:"coder-ce-deploy",Data:$r}')" \
                         "${WAIT_HANDLE_URL}" || true
-                    elif [ -n "${CFN_RESPONSE_URL:-}" ]; then
+                    fi
+                    if [ -n "${CFN_RESPONSE_URL:-}" ]; then
                       curl -sS -X PUT -H 'Content-Type:' --data-binary \
                         "$(jq -cn --arg r "$1" --arg s "${CFN_STACK_ID}" --arg q "${CFN_REQUEST_ID}" \
                           --arg l "${CFN_LOGICAL_RESOURCE_ID}" --arg p "${CFN_PHYSICAL_RESOURCE_ID}" \
@@ -1345,6 +1353,11 @@ Resources:
                   if ! (cd "$assets_dir" && sha256sum --check --strict "${assets_dir}.sha256"); then
                     fail "Deployment assets at ${ASSETS_BASE_URL} do not match the SHA-256 hashes in this template (asset release ${ASSETS_VERSION}); nothing was run."
                   fi
+            build:
+              commands:
+                - |
+                  # Runs only after pre_build verified every asset.
+                  assets_dir="${PWD}/coder-ce-assets"
                   CODER_CE_ASSETS_DIR="$assets_dir" bash "${assets_dir}/coder-ce-deploy.sh" "${CODER_CE_ACTION}"
       Tags:
         - Key: coder:edition
@@ -1363,9 +1376,16 @@ Resources:
             Principal:
               Service: lambda.amazonaws.com
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
       Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CoderDeployTriggerLogGroup.Arn
         - PolicyName: coder-ce-deploy-trigger
           PolicyDocument:
             Version: '2012-10-17'
@@ -1377,6 +1397,9 @@ Resources:
                   - codebuild:BatchGetBuilds
                   - codebuild:ListBuildsForProject
                 Resource: !GetAtt CoderDeployProject.Arn
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
       Tags:
         - Key: coder:edition
           Value: community
@@ -1406,6 +1429,7 @@ Resources:
           log = logging.getLogger()
           log.setLevel(logging.INFO)
           codebuild = boto3.client("codebuild")
+          cloudformation = boto3.client("cloudformation")
 
 
           def env(name, value):
@@ -1434,6 +1458,16 @@ Resources:
                       codebuild.stop_build(id=build["id"])
 
 
+          def cfn_response_env(event, physical_id):
+              return [
+                  env("CFN_RESPONSE_URL", event["ResponseURL"]),
+                  env("CFN_STACK_ID", event["StackId"]),
+                  env("CFN_REQUEST_ID", event["RequestId"]),
+                  env("CFN_LOGICAL_RESOURCE_ID", event["LogicalResourceId"]),
+                  env("CFN_PHYSICAL_RESOURCE_ID", physical_id),
+              ]
+
+
           def handler(event, context):
               request = event["RequestType"]
               props = event["ResourceProperties"]
@@ -1445,15 +1479,26 @@ Resources:
                   if request == "Delete":
                       stop_running_builds(project)
                       build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
-                          env("CODER_CE_ACTION", "teardown"),
-                          env("CFN_RESPONSE_URL", event["ResponseURL"]),
-                          env("CFN_STACK_ID", event["StackId"]),
-                          env("CFN_REQUEST_ID", event["RequestId"]),
-                          env("CFN_LOGICAL_RESOURCE_ID", event["LogicalResourceId"]),
-                          env("CFN_PHYSICAL_RESOURCE_ID", physical_id),
-                      ])
+                          env("CODER_CE_ACTION", "teardown"), *cfn_response_env(event, physical_id)])
                       log.info("Started teardown build %s", build["build"]["id"])
                       return
+                  if request == "Update":
+                      status = cloudformation.describe_stacks(
+                          StackName=event["StackId"])["Stacks"][0]["StackStatus"]
+                      if status == "UPDATE_ROLLBACK_IN_PROGRESS":
+                          # Don't re-run the deployment while rolling back: a
+                          # failing job would also fail the rollback.
+                          log.info("Stack is rolling back; not starting a deployment build")
+                          respond(event, context, physical_id, "SUCCESS",
+                                  "Rollback: deployment job not re-run. Start the CodeBuild project to re-apply the previous settings.")
+                          return
+                      # The job answers CloudFormation itself, so a failed
+                      # deployment fails the stack update.
+                      build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                          env("CODER_CE_ACTION", "deploy"), *cfn_response_env(event, physical_id)])
+                      log.info("Started update deployment build %s", build["build"]["id"])
+                      return
+                  # Create: the job signals CoderDeployWaitCondition.
                   build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
                       env("CODER_CE_ACTION", "deploy"),
                       env("WAIT_HANDLE_URL", props["WaitHandleUrl"]),
@@ -1554,5 +1599,5 @@ Outputs:
     Value: !Sub '${CoderAuroraCluster.Endpoint.Address}:${CoderAuroraCluster.Endpoint.Port}'
 
   DeploymentLogs:
-    Description: CloudWatch log group of the deployment job
-    Value: !Sub '/aws/codebuild/${EKSClusterName}-deploy'
+    Description: CloudWatch log group of the deployment and teardown job
+    Value: !Ref CoderDeployLogGroup
