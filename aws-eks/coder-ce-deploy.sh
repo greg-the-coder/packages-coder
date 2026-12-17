@@ -22,7 +22,7 @@
 #
 # Environment (set by the CodeBuild project):
 #   EKS_CLUSTER_NAME, KUBERNETES_VERSION, CODER_VERSION, STACK_NAME,
-#   AWS_PARTITION, VPC_ID, {PUBLIC,PRIVATE}_SUBNET_{1,2}[_AZ], KMS_KEY_ARN,
+#   AWS_PARTITION, VPC_ID, PRIVATE_SUBNET_{1,2}[_AZ], KMS_KEY_ARN,
 #   CODER_SERVER_ROLE_ARN, CODER_WORKSPACE_ROLE_ARN, CLUSTER_ADMIN_PRINCIPAL_ARN,
 #   EKS_CLUSTER_ROLE_ARN, EKS_NODE_ROLE_ARN, LOG_RETENTION_DAYS,
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
@@ -218,10 +218,67 @@ check_assets_major_version() {
   fi
 }
 
+# EKS Auto Mode's built-in "default" NodeClass, which the built-in system and
+# general-purpose pools and both Coder pools use, launches nodes in the
+# cluster's subnets. The cluster therefore gets only the private subnets:
+# nodes have no public IPs and reach the internet through the NAT gateways.
+# Clusters created by asset release 1.0.3 or earlier also had the public
+# subnets and are moved here. The security groups are passed unchanged.
+use_private_subnets_only() {
+  local current want config update_id status i
+  want="$(printf '%s\n' "$PRIVATE_SUBNET_1" "$PRIVATE_SUBNET_2" | sort | paste -sd, -)"
+  current="$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+    --query 'cluster.resourcesVpcConfig.subnetIds' --output json | jq -r 'sort | join(",")')"
+  [ "$current" = "$want" ] && return 0
+
+  log "Moving EKS cluster ${CLUSTER} to the private subnets ${want} (was ${current})"
+  config="$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+    --query 'cluster.resourcesVpcConfig.securityGroupIds' --output json |
+    jq -c --arg s1 "$PRIVATE_SUBNET_1" --arg s2 "$PRIVATE_SUBNET_2" \
+      '{subnetIds: [$s1, $s2], securityGroupIds: .}')"
+  update_id="$(aws eks update-cluster-config --name "$CLUSTER" --region "$REGION" \
+    --resources-vpc-config "$config" --query 'update.id' --output text)"
+  for ((i = 1; i <= 90; i++)); do
+    status="$(aws eks describe-update --name "$CLUSTER" --region "$REGION" \
+      --update-id "$update_id" --query 'update.status' --output text)"
+    case "$status" in
+      Successful) return 0 ;;
+      Failed | Cancelled)
+        echo "ERROR: EKS cluster update ${update_id} (private subnets only) ended ${status}." >&2
+        return 1
+        ;;
+    esac
+    sleep 20
+  done
+  echo "ERROR: EKS cluster update ${update_id} (private subnets only) did not finish in 30 minutes." >&2
+  return 1
+}
+
+# Logs a warning if the default NodeClass still selects a public subnet or a
+# node still has a public IP, for example a node launched before
+# use_private_subnets_only moved the cluster. Auto Mode replaces those nodes
+# when they expire (see apply_node_pools).
+check_node_subnets() {
+  local subnets subnet public_nodes
+  subnets="$(kubectl get nodeclasses.eks.amazonaws.com default -o json 2> /dev/null |
+    jq -r '[.spec.subnetSelectorTerms[]?.id, .status.subnets[]?.id] | map(select(. != null)) | unique | join(" ")')" || true
+  for subnet in $subnets; do
+    case "$subnet" in
+      "$PRIVATE_SUBNET_1" | "$PRIVATE_SUBNET_2") ;;
+      *) warn "the default NodeClass still selects subnet ${subnet}, which isn't one of the stack's private subnets." ;;
+    esac
+  done
+  public_nodes="$(kubectl get nodes -o json |
+    jq -r '[.items[] | select(any(.status.addresses[]?; .type == "ExternalIP")) | .metadata.name] | join(" ")')" || true
+  [ -z "$public_nodes" ] ||
+    warn "these nodes have public IP addresses: ${public_nodes}. Delete them (kubectl delete node) to have Auto Mode replace them in the private subnets."
+}
+
 create_cluster() {
   if cluster_exists; then
     check_assets_major_version
     log "EKS cluster ${CLUSTER} already exists; skipping creation."
+    use_private_subnets_only
     return 0
   fi
 
@@ -245,11 +302,6 @@ autoModeConfig:
 vpc:
   id: ${VPC_ID}
   subnets:
-    public:
-      ${PUBLIC_SUBNET_1_AZ}:
-        id: ${PUBLIC_SUBNET_1}
-      ${PUBLIC_SUBNET_2_AZ}:
-        id: ${PUBLIC_SUBNET_2}
     private:
       ${PRIVATE_SUBNET_1_AZ}:
         id: ${PRIVATE_SUBNET_1}
@@ -1016,7 +1068,6 @@ publish_parameters() {
 
 deploy() {
   require_env REGION CLUSTER KUBERNETES_VERSION CODER_VERSION STACK_NAME VPC_ID \
-    PUBLIC_SUBNET_1 PUBLIC_SUBNET_1_AZ PUBLIC_SUBNET_2 PUBLIC_SUBNET_2_AZ \
     PRIVATE_SUBNET_1 PRIVATE_SUBNET_1_AZ PRIVATE_SUBNET_2 PRIVATE_SUBNET_2_AZ \
     KMS_KEY_ARN CODER_SERVER_ROLE_ARN CODER_WORKSPACE_ROLE_ARN EKS_CLUSTER_ROLE_ARN \
     EKS_NODE_ROLE_ARN LOG_RETENTION_DAYS DB_HOST DB_PORT DB_NAME \
@@ -1031,6 +1082,7 @@ deploy() {
   prepare_namespaces
   apply_workspace_policies
   apply_node_pools
+  check_node_subnets
   associate_pod_roles
   bootstrap_database
   install_coder
