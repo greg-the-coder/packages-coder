@@ -182,14 +182,29 @@ download_asset() {
   cp "${CODER_CE_ASSETS_DIR}/$1" "${WORKDIR}/$1"
 }
 
+# Starts a port-forward to Coder and waits until Coder answers on it. A node
+# that EKS Auto Mode has just launched (the rollout of a new coderd pod often
+# needs one) refuses kubelet connections with "tls: internal error" until its
+# kubelet serving certificate is issued, so kubectl port-forward exits at
+# once. It is restarted until Coder answers, for up to 5 minutes.
 start_port_forward() {
-  kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE}" 18080:80 > "${WORKDIR}/port-forward.log" 2>&1 &
-  PORT_FORWARD_PID=$!
-  if ! retry 30 2 curl -fsS -o /dev/null http://127.0.0.1:18080/healthz; then
-    cat "${WORKDIR}/port-forward.log" >&2
-    echo "ERROR: Coder did not answer on the port-forward." >&2
-    return 1
-  fi
+  local i
+  for ((i = 1; i <= 30; i++)); do
+    if [ -z "$PORT_FORWARD_PID" ] || ! kill -0 "$PORT_FORWARD_PID" 2> /dev/null; then
+      if [ -n "$PORT_FORWARD_PID" ]; then
+        wait "$PORT_FORWARD_PID" 2> /dev/null || true
+        log "kubectl port-forward exited ($(tail -n 1 "${WORKDIR}/port-forward.log")); retrying"
+      fi
+      kubectl -n "$NAMESPACE" port-forward "svc/${RELEASE}" 18080:80 > "${WORKDIR}/port-forward.log" 2>&1 &
+      PORT_FORWARD_PID=$!
+      sleep 2
+    fi
+    curl -fs -o /dev/null http://127.0.0.1:18080/healthz && return 0
+    sleep 8
+  done
+  cat "${WORKDIR}/port-forward.log" >&2
+  echo "ERROR: Coder did not answer on the port-forward." >&2
+  return 1
 }
 
 stop_port_forward() {
@@ -718,7 +733,11 @@ EOF
     [ "${failed:-0}" -gt 3 ] && break
     sleep 10
   done
-  kubectl -n "$NAMESPACE" logs "job/${job}" || true
+  # Retried for the same new-node kubelet certificate delay as port-forward.
+  for ((i = 1; i <= 6; i++)); do
+    kubectl -n "$NAMESPACE" logs "job/${job}" && break
+    sleep 10
+  done
   kubectl -n "$NAMESPACE" delete secret "$job" --ignore-not-found > /dev/null
   if [ "${succeeded:-0}" -lt 1 ]; then
     if kubectl -n "$NAMESPACE" get secret coder-db-url > /dev/null 2>&1; then
@@ -736,6 +755,24 @@ EOF
     --dry-run=client -o yaml | kubectl apply -f - > /dev/null
 }
 
+# Coder doesn't support downgrades: its database may already have the newer
+# version's migrations. A stack update that failed after Helm upgraded Coder
+# rolls CoderVersion back while the newer Coder keeps running, so the next
+# update must not install the older version.
+check_no_downgrade() {
+  local installed
+  installed="$(helm list --namespace "$NAMESPACE" --filter "^${RELEASE}\$" --output json |
+    jq -r '.[0].chart // empty')"
+  installed="${installed#coder-}"
+  if [ -z "$installed" ] || [ "$installed" = "$CODER_VERSION" ]; then
+    return 0
+  fi
+  if [ "$(printf '%s\n' "$installed" "$CODER_VERSION" | sort -V | tail -n 1)" = "$installed" ]; then
+    echo "ERROR: Coder ${installed} is installed, and this stack's CoderVersion is ${CODER_VERSION}. Coder can't be downgraded: update the stack with CoderVersion ${installed} or later." >&2
+    return 1
+  fi
+}
+
 install_coder() {
   local values="${WORKDIR}/coder-ce-helm-values.yaml"
 
@@ -751,6 +788,7 @@ install_coder() {
 
   log "Installing Coder ${CODER_VERSION} with Helm"
   helm repo add coder-v2 https://helm.coder.com/v2 --force-update > /dev/null
+  check_no_downgrade
   helm upgrade --install "$RELEASE" coder-v2/coder --namespace "$NAMESPACE" \
     --version "$CODER_VERSION" --values "$values"
 
