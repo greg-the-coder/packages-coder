@@ -202,7 +202,7 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.1"
+      Version: "1.0.2"
       DeployScriptSha256: "75fb60d595490d2f49a5efa9a14c90da0c865a2e50bd4882217fb30149d18f29"
       HelmValuesSha256: "2133856bfa40d8bb38544d359044f25f9331390e1cf09495cc3d8ae48474a737"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
@@ -424,6 +424,7 @@ Resources:
               # eksctl creates the cluster with the two roles CloudFormation
               # made (iam.serviceRoleARN, autoModeConfig.nodeRoleARN); it
               # doesn't create, change or attach policies to any IAM role.
+              # EKS checks the Auto Mode node role as passed to EC2.
               - Sid: PassEksRoles
                 Effect: Allow
                 Action:
@@ -434,7 +435,9 @@ Resources:
                   - !GetAtt CoderEksNodeRole.Arn
                 Condition:
                   StringEqualsIfExists:
-                    iam:PassedToService: eks.amazonaws.com
+                    iam:PassedToService:
+                      - eks.amazonaws.com
+                      - ec2.amazonaws.com
               - Sid: EksctlIamRead
                 Effect: Allow
                 Action:
