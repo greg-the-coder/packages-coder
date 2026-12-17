@@ -203,7 +203,7 @@ Mappings:
   Release:
     Assets:
       Version: "1.0.4"
-      DeployScriptSha256: "255c2f801b0e49cc10c6eb341d982a0a3a112917ae1474fc6ee1d1e291c63e70"
+      DeployScriptSha256: "c3de64b42ff3da7f4abd987bfe813bc7b3552a7885f92f9ed86e6422d2f48c06"
       HelmValuesSha256: "2133856bfa40d8bb38544d359044f25f9331390e1cf09495cc3d8ae48474a737"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
