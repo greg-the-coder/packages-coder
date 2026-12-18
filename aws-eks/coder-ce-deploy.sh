@@ -618,7 +618,9 @@ EOF
 # coderd (Helm values) and workspace pods (coder-ws-node-pool policy) run on
 # them; everything else stays on Auto Mode's general-purpose pool. Instance
 # types are AMD-based, non-burstable M-family instances: coderd is fixed at 1
-# vCPU and 2 GiB, which fits on a large.
+# vCPU and 2 GiB, which fits on a large. Workspace nodes start at xlarge,
+# because EC2 Nitro Sandboxes (runtimeClassName: isolated-sandbox) don't
+# support m7a.large or m6a.large; every listed workspace type supports them.
 apply_node_pools() {
   log "Applying the ${CONTROL_PLANE_NODE_POOL} and ${WORKSPACE_NODE_POOL} node pools"
   kubectl apply -f - << EOF
@@ -678,11 +680,9 @@ spec:
         - key: node.kubernetes.io/instance-type
           operator: In
           values:
-            - m7a.large
             - m7a.xlarge
             - m7a.2xlarge
             - m7a.4xlarge
-            - m6a.large
             - m6a.xlarge
             - m6a.2xlarge
             - m6a.4xlarge
