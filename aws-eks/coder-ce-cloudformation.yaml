@@ -214,8 +214,8 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.5"
-      DeployScriptSha256: "bb9b16c8ef99e086393964f78b4baaa1b49a7c7bc2c11463a3f39040eb72a7f9"
+      Version: "1.0.6"
+      DeployScriptSha256: "73efc083323a1355fcb9372144c05a211c5207e4e9b45fac44b2f50a3953a256"
       HelmValuesSha256: "93e56270a69ed4c951af4196e8f686ef0481906e7bb20c1cca8b96c950e434b9"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
