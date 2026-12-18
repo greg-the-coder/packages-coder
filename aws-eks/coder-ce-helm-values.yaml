@@ -40,6 +40,14 @@ coder:
       value: "false"
     - name: CODER_DERP_SERVER_ENABLE
       value: "true"
+    # Requests reach coderd through CloudFront, the VPC origin and the NLB, so
+    # coderd sees a VPC address. CloudFront appends the viewer's address to
+    # X-Forwarded-For; coderd trusts the header only from VPC addresses and
+    # uses the rightmost address outside the VPC, so a client can't spoof it.
+    - name: CODER_PROXY_TRUSTED_HEADERS
+      value: "X-Forwarded-For"
+    - name: CODER_PROXY_TRUSTED_ORIGINS
+      value: "CODER_CE_VPC_CIDR"
     - name: CODER_TELEMETRY_INSTALL_SOURCE
       value: "aws_marketplace"
 
