@@ -535,6 +535,84 @@ spec:
 EOF
 }
 
+# Base egress policy for workspaces: pods in WORKSPACE_NAMESPACE can reach
+# anything outside the VPC (the internet, the CloudFront access URL, AWS APIs
+# through the NAT gateways, the node-local DNS resolver at the Service CIDR,
+# and EKS Pod Identity), but nothing inside it: not coderd, the internal NLB,
+# Aurora, the nodes or other workspaces. The instance metadata service is
+# blocked as well. Adopters can add NetworkPolicies of their own: Kubernetes
+# allows the union of all policies that select a pod, so an extra policy can
+# open a VPC address, and replacing this one can narrow the internet rule.
+# NetworkPolicies don't apply to host-network pods, so a validating policy
+# rejects those in WORKSPACE_NAMESPACE.
+apply_workspace_network_policy() {
+  log "Applying the ${WORKSPACE_NAMESPACE} network policy"
+  # EKS Auto Mode enforces NetworkPolicies only once this is set. The
+  # built-in NodeClass's networkPolicy default stays DefaultAllow, so only
+  # pods selected by a policy are restricted.
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amazon-vpc-cni
+  namespace: kube-system
+data:
+  enable-network-policy-controller: "true"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coder-ws-egress
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - ${VPC_CIDR}
+              - 169.254.169.254/32
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: coder-ws-no-host-network
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+      message: >-
+        Pods in ${WORKSPACE_NAMESPACE} can't use hostNetwork: it bypasses the
+        coder-ws-egress network policy.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-no-host-network
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-no-host-network
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+EOF
+}
+
 # EKS Auto Mode node pools on the built-in "default" NodeClass: one for the
 # Coder control plane and one for workspaces. Both are tainted, so only
 # coderd (Helm values) and workspace pods (coder-ws-node-pool policy) run on
@@ -1120,6 +1198,7 @@ deploy() {
   grant_cluster_admin
   prepare_namespaces
   apply_workspace_policies
+  apply_workspace_network_policy
   apply_node_pools
   check_node_subnets
   associate_pod_roles
