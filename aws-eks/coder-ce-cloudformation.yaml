@@ -30,6 +30,7 @@ Metadata:
           - DatabaseName
           - DatabaseMasterUsername
           - DatabaseMaxCapacity
+          - DatabaseHighAvailability
       - Label:
           default: Advanced
         Parameters:
@@ -61,6 +62,8 @@ Metadata:
         default: Database master username
       DatabaseMaxCapacity:
         default: Database maximum capacity (ACUs)
+      DatabaseHighAvailability:
+        default: Database standby in a second Availability Zone
       DeployImageRepository:
         default: Deployment image repository
       AssetsBucketName:
@@ -156,6 +159,15 @@ Parameters:
     Default: 16
     AllowedValues: [4, 8, 16, 32, 64, 128]
 
+  DatabaseHighAvailability:
+    Description: >-
+      Add an Aurora reader in the other Availability Zone, which Aurora fails
+      over to if the writer or its zone fails. Roughly doubles the database
+      cost: the reader scales with the writer (at least 0.5 ACU).
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
   DeployImageRepository:
     Description: >-
       Container image repository for the CodeBuild deployment job (built from
@@ -202,15 +214,16 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.4"
-      DeployScriptSha256: "c3de64b42ff3da7f4abd987bfe813bc7b3552a7885f92f9ed86e6422d2f48c06"
-      HelmValuesSha256: "2133856bfa40d8bb38544d359044f25f9331390e1cf09495cc3d8ae48474a737"
+      Version: "1.0.5"
+      DeployScriptSha256: "bb9b16c8ef99e086393964f78b4baaa1b49a7c7bc2c11463a3f39040eb72a7f9"
+      HelmValuesSha256: "93e56270a69ed4c951af4196e8f686ef0481906e7bb20c1cca8b96c950e434b9"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
 Conditions:
   IsAWSPartition: !Equals [!Ref AWS::Partition, aws]
   BedrockAnthropicEnabled: !Equals [!Ref EnableBedrockAnthropic, "true"]
   BedrockOpenAIEnabled: !Equals [!Ref EnableBedrockOpenAI, "true"]
+  DatabaseHighAvailabilityEnabled: !Equals [!Ref DatabaseHighAvailability, "true"]
 
 Resources:
   ################## Logging #################
@@ -856,6 +869,9 @@ Resources:
               - Effect: Allow
                 Action: ec2:DescribeAvailabilityZones
                 Resource: '*'
+              - Effect: Allow
+                Action: rds:DescribeDBInstances
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${EKSClusterName}-aurora-instance'
       Tags:
         - Key: coder:edition
           Value: community
@@ -902,7 +918,16 @@ Resources:
                   if event["RequestType"] == "Delete":
                       respond(event, context, "SUCCESS")
                       return
-                  excluded = set(event["ResourceProperties"]["ExcludedZoneIds"])
+                  props = event["ResourceProperties"]
+                  if "WriterInstanceId" in props:
+                      # Aurora reader: the candidate zone the writer isn't in.
+                      writer = boto3.client("rds").describe_db_instances(
+                          DBInstanceIdentifier=props["WriterInstanceId"])["DBInstances"][0]["AvailabilityZone"]
+                      other = [z for z in props["Zones"] if z != writer]
+                      log.info("Writer is in %s; reader goes to %s", writer, other)
+                      respond(event, context, "SUCCESS", {"Zone": other[0]})
+                      return
+                  excluded = set(props["ExcludedZoneIds"])
                   zones = boto3.client("ec2").describe_availability_zones(Filters=[
                       {"Name": "zone-type", "Values": ["availability-zone"]},
                       {"Name": "state", "Values": ["available"]},
@@ -1198,6 +1223,37 @@ Resources:
         - Key: coder:edition
           Value: community
 
+  # The writer was created without a fixed zone (setting one now would
+  # replace it), so the reader's zone is looked up: the other subnet's zone.
+  # The properties never change, so a later failover doesn't move the reader.
+  AuroraReaderAvailabilityZone:
+    Type: Custom::AuroraReaderAvailabilityZone
+    Condition: DatabaseHighAvailabilityEnabled
+    Properties:
+      ServiceToken: !GetAtt AvailabilityZoneSelectorFunction.Arn
+      WriterInstanceId: !Ref CoderAuroraInstance
+      Zones:
+        - !GetAtt AvailabilityZones.Zone1
+        - !GetAtt AvailabilityZones.Zone2
+
+  # Failover target. Promotion tier 0, so Aurora prefers it, and it scales
+  # with the writer, so it can take the writer's load at once. coderd uses
+  # the cluster endpoint, which follows the writer.
+  CoderAuroraReaderInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: DatabaseHighAvailabilityEnabled
+    Properties:
+      DBInstanceIdentifier: !Sub '${EKSClusterName}-aurora-reader'
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref CoderAuroraCluster
+      AvailabilityZone: !GetAtt AuroraReaderAvailabilityZone.Zone
+      PromotionTier: 0
+      PubliclyAccessible: false
+      Tags:
+        - Key: coder:edition
+          Value: community
+
   ################## Deployment #####################
 
   CoderDeployProject:
@@ -1264,6 +1320,8 @@ Resources:
             Value: !Ref LogRetentionInDays
           - Name: VPC_ID
             Value: !Ref CoderVPC
+          - Name: VPC_CIDR
+            Value: !GetAtt CoderVPC.CidrBlock
           - Name: PRIVATE_SUBNET_1
             Value: !Ref PrivateSubnet1
           - Name: PRIVATE_SUBNET_1_AZ
