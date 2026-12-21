@@ -69,6 +69,9 @@ PLACEHOLDER_ORIGIN="placeholder.example.com"
 ORIGIN_READ_TIMEOUT=120
 ORIGIN_KEEPALIVE_TIMEOUT=30
 BOOTSTRAP_IMAGE="public.ecr.aws/docker/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+# https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html
+POD_IDENTITY_IP="169.254.170.23"
+EGRESS_CHECK_POD="coder-ws-egress-check"
 # Coder Agents models run in Amazon Bedrock in us-east-1: Claude through the
 # bedrock-runtime US cross-Region inference profiles, and the OpenAI GPT
 # models through bedrock-mantle, which serves them only in us-east-1. The
@@ -168,6 +171,28 @@ cluster_exists() {
   aws eks describe-cluster --name "$CLUSTER" --region "$REGION" > /dev/null 2>&1
 }
 
+# The cluster's IPv4 Service CIDR, which EKS chooses at creation
+# (10.100.0.0/16 or 172.20.0.0/16) unless it was set explicitly.
+cluster_service_cidr() {
+  local cidr
+  cidr="$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
+    --query 'cluster.kubernetesNetworkConfig.serviceIpv4Cidr' --output text)"
+  if ! [[ "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+    echo "ERROR: could not read the Service CIDR of ${CLUSTER} (got '${cidr}')." >&2
+    return 1
+  fi
+  echo "$cidr"
+}
+
+# cidr_host <IPv4 CIDR> <n>: the nth address of the CIDR's network.
+cidr_host() {
+  local addr="${1%/*}" bits="${1#*/}" a b c d ip
+  IFS=. read -r a b c d <<< "$addr"
+  ip=$(( ((a << 24) | (b << 16) | (c << 8) | d) & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+  ip=$(( ip + $2 ))
+  echo "$(( (ip >> 24) & 255 )).$(( (ip >> 16) & 255 )).$(( (ip >> 8) & 255 )).$(( ip & 255 ))"
+}
+
 update_kubeconfig() {
   aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" > /dev/null
 }
@@ -218,7 +243,7 @@ stop_port_forward() {
 # --- Deploy -----------------------------------------------------------------
 
 # A new major asset release can't update a stack created by an older one (see
-# the README's release table). Failing here rolls the stack update back.
+# Versioning in RELEASING.md). Failing here rolls the stack update back.
 check_assets_major_version() {
   local created
   created="$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" \
@@ -237,8 +262,8 @@ check_assets_major_version() {
 # general-purpose pools and both Coder pools use, launches nodes in the
 # cluster's subnets. The cluster therefore gets only the private subnets:
 # nodes have no public IPs and reach the internet through the NAT gateways.
-# Clusters created by asset release 1.0.3 or earlier also had the public
-# subnets and are moved here. The security groups are passed unchanged.
+# A cluster that also has the public subnets is moved here. The security
+# groups are passed unchanged.
 use_private_subnets_only() {
   local current want config update_id status i
   want="$(printf '%s\n' "$PRIVATE_SUBNET_1" "$PRIVATE_SUBNET_2" | sort | paste -sd, -)"
@@ -536,17 +561,22 @@ EOF
 }
 
 # Base egress policy for workspaces: pods in WORKSPACE_NAMESPACE can reach
-# anything outside the VPC (the internet, the CloudFront access URL, AWS APIs
-# through the NAT gateways, the node-local DNS resolver at the Service CIDR,
-# and EKS Pod Identity), but nothing inside it: not coderd, the internal NLB,
-# Aurora, the nodes or other workspaces. The instance metadata service is
-# blocked as well. Adopters can add NetworkPolicies of their own: Kubernetes
-# allows the union of all policies that select a pod, so an extra policy can
-# open a VPC address, and replacing this one can narrow the internet rule.
-# NetworkPolicies don't apply to host-network pods, so a validating policy
-# rejects those in WORKSPACE_NAMESPACE.
+# the internet (the CloudFront access URL, AWS APIs and everything else
+# through the NAT gateways), DNS and EKS Pod Identity, and nothing else: not
+# the VPC (coderd's pod, the internal NLB, Aurora, nodes, other workspaces),
+# not the Service range (Service ClusterIPs such as coder.coder.svc, which
+# excluding the VPC alone doesn't block) and no other link-local address
+# (instance metadata). Auto Mode runs CoreDNS on each node at the Service
+# CIDR's .10 address. Adopters can add NetworkPolicies of their own:
+# Kubernetes allows the union of all policies that select a pod, so an extra
+# policy can open a destination, and editing this one can narrow the
+# internet rule. NetworkPolicies don't apply to host-network pods, so a
+# validating policy rejects those in WORKSPACE_NAMESPACE.
 apply_workspace_network_policy() {
-  log "Applying the ${WORKSPACE_NAMESPACE} network policy"
+  local service_cidr dns_ip
+  service_cidr="$(cluster_service_cidr)" || return 1
+  dns_ip="$(cidr_host "$service_cidr" 10)"
+  log "Applying the ${WORKSPACE_NAMESPACE} network policy (Service CIDR ${service_cidr}, DNS ${dns_ip})"
   # EKS Auto Mode enforces NetworkPolicies only once this is set. The
   # built-in NodeClass's networkPolicy default stays DefaultAllow, so only
   # pods selected by a policy are restricted.
@@ -575,7 +605,21 @@ spec:
             cidr: 0.0.0.0/0
             except:
               - ${VPC_CIDR}
-              - 169.254.169.254/32
+              - ${service_cidr}
+              - 169.254.0.0/16
+    - to:
+        - ipBlock:
+            cidr: ${dns_ip}/32
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # EKS Pod Identity's credential endpoint, a fixed address on every node
+    # and inside Nitro Sandboxes.
+    - to:
+        - ipBlock:
+            cidr: ${POD_IDENTITY_IP}/32
+      ports:
+        - { protocol: TCP, port: 80 }
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -733,10 +777,9 @@ associate_pod_roles() {
 # cannot reach Aurora, so an in-cluster Job runs psql with the RDS-managed
 # master credential, which is removed again afterwards.
 #
-# Asset releases 1.0.1 and 1.0.2 left the master inheriting rds_iam, so on
-# those stacks the master password no longer works and the Job fails. If the
-# database was bootstrapped before (the coder-db-url secret exists), that
-# failure only warns, so updates of those stacks still work.
+# If the Job fails but the database was bootstrapped before (the
+# coder-db-url secret exists), that failure only warns, so an update isn't
+# blocked by a master password that no longer works.
 bootstrap_database() {
   local job="coder-db-bootstrap" i succeeded failed
 
@@ -819,7 +862,7 @@ EOF
   kubectl -n "$NAMESPACE" delete secret "$job" --ignore-not-found > /dev/null
   if [ "${succeeded:-0}" -lt 1 ]; then
     if kubectl -n "$NAMESPACE" get secret coder-db-url > /dev/null 2>&1; then
-      warn "the database bootstrap Job did not succeed. The database was bootstrapped before, so the deployment continues with that setup. If the log shows 'PAM authentication failed', the stack was created with asset release 1.0.1 or 1.0.2; see the README."
+      warn "the database bootstrap Job did not succeed. The database was bootstrapped before, so the deployment continues with that setup."
       kubectl -n "$NAMESPACE" delete job "$job" --ignore-not-found > /dev/null
       return 0
     fi
@@ -1174,6 +1217,105 @@ check_health() {
   return 1
 }
 
+# Regression check for the coder-ws-egress policy: a pod in
+# WORKSPACE_NAMESPACE must resolve DNS but not reach coderd, through its
+# Service or its pod IP. The pod runs on the control-plane node pool, whose
+# node is already up, so the check doesn't launch a workspace node; the
+# network policy applies to every pod in the namespace. A new pod's traffic
+# is allowed until its policy is programmed, so the probe retries for a
+# minute. Only a pod that still reaches coderd fails the deployment; a check
+# that can't run is a warning.
+check_workspace_egress() {
+  local svc="${RELEASE}.${NAMESPACE}.svc.cluster.local" pod_ip phase="" result i
+  pod_ip="$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=coder \
+    -o jsonpath='{.items[0].status.podIP}' 2> /dev/null || true)"
+  log "Checking that ${WORKSPACE_NAMESPACE} pods can't reach coderd"
+  kubectl -n "$WORKSPACE_NAMESPACE" delete pod "$EGRESS_CHECK_POD" --ignore-not-found --wait=true > /dev/null
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${EGRESS_CHECK_POD}
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 240
+  automountServiceAccountToken: false
+  nodeSelector:
+    karpenter.sh/nodepool: ${CONTROL_PLANE_NODE_POOL}
+  tolerations:
+    - key: ${NODE_POOL_TAINT_KEY}
+      operator: Equal
+      value: ${CONTROL_PLANE_NODE_POOL}
+      effect: NoSchedule
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: ${BOOTSTRAP_IMAGE}
+      env:
+        - { name: SVC, value: "${svc}" }
+        - { name: POD_IP, value: "${pod_ip}" }
+      resources:
+        requests: { cpu: 10m, memory: 32Mi }
+        limits: { memory: 64Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      command:
+        - /bin/sh
+        - -c
+        - |
+          for i in 1 2 3 4 5 6; do
+            nslookup "\$SVC" > /dev/null 2>&1 && break
+            [ "\$i" = 6 ] && { echo "EGRESS-CHECK: DNS-FAILED"; exit 0; }
+            sleep 5
+          done
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            open=""
+            wget -q -T 5 -O /dev/null "http://\$SVC/healthz" 2> /dev/null && open="\$SVC"
+            if [ -n "\$POD_IP" ] && wget -q -T 5 -O /dev/null "http://\$POD_IP:8080/healthz" 2> /dev/null; then
+              open="\$open \$POD_IP:8080"
+            fi
+            [ -z "\$open" ] && { echo "EGRESS-CHECK: BLOCKED"; exit 0; }
+            sleep 5
+          done
+          echo "EGRESS-CHECK: REACHABLE \$open"
+EOF
+
+  for ((i = 1; i <= 30; i++)); do
+    phase="$(kubectl -n "$WORKSPACE_NAMESPACE" get pod "$EGRESS_CHECK_POD" -o jsonpath='{.status.phase}' 2> /dev/null || true)"
+    case "$phase" in Succeeded | Failed) break ;; esac
+    sleep 10
+  done
+  result="$(kubectl -n "$WORKSPACE_NAMESPACE" logs "$EGRESS_CHECK_POD" 2> /dev/null |
+    grep '^EGRESS-CHECK:' | tail -n 1 || true)"
+  kubectl -n "$WORKSPACE_NAMESPACE" delete pod "$EGRESS_CHECK_POD" --ignore-not-found --wait=false > /dev/null || true
+
+  case "$result" in
+    "EGRESS-CHECK: BLOCKED")
+      log "${WORKSPACE_NAMESPACE} pods can't reach coderd"
+      ;;
+    "EGRESS-CHECK: REACHABLE"*)
+      echo "ERROR: a pod in ${WORKSPACE_NAMESPACE} reached coderd (${result#EGRESS-CHECK: REACHABLE }): the coder-ws-egress network policy isn't enforced." >&2
+      return 1
+      ;;
+    "EGRESS-CHECK: DNS-FAILED")
+      warn "a pod in ${WORKSPACE_NAMESPACE} could not resolve ${svc}: workspaces may have no DNS. Check the coder-ws-egress network policy."
+      ;;
+    *)
+      warn "the ${WORKSPACE_NAMESPACE} egress check did not finish (pod phase: ${phase:-unknown}); the network policy was not verified."
+      ;;
+  esac
+}
+
 publish_parameters() {
   aws ssm put-parameter --region "$REGION" --overwrite --type String \
     --name "${SSM_PREFIX}/cluster-name" --value "$CLUSTER" > /dev/null
@@ -1204,6 +1346,7 @@ deploy() {
   associate_pod_roles
   bootstrap_database
   install_coder
+  check_workspace_egress
   create_first_admin
   configure_coder_agents
   connect_cloudfront
