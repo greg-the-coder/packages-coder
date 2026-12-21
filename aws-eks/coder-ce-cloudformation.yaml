@@ -214,8 +214,8 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.6"
-      DeployScriptSha256: "73efc083323a1355fcb9372144c05a211c5207e4e9b45fac44b2f50a3953a256"
+      Version: "1.0.7"
+      DeployScriptSha256: "8720932be3aa996b024d7af458817a3cf17809f34f471b6a034c5d05b5cf0da5"
       HelmValuesSha256: "93e56270a69ed4c951af4196e8f686ef0481906e7bb20c1cca8b96c950e434b9"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
@@ -1611,6 +1611,10 @@ Outputs:
   CoderURL:
     Description: Coder URL
     Value: !Sub 'https://${CoderCloudFrontDistribution.DomainName}'
+
+  NatGatewayPublicIps:
+    Description: Public IP addresses of the two NAT gateways. Workspace and coderd traffic to the internet comes from these addresses.
+    Value: !Join [', ', [!Ref NatGateway1EIP, !Ref NatGateway2EIP]]
 
   CoderAdminUsername:
     Description: Username of the first Coder admin
