@@ -20,7 +20,7 @@ The four `coder-ce-*` files are published together to S3 as a versioned, SHA-256
 
 ## What the stack does
 
-1. **CloudFormation** creates the VPC, Aurora (IAM authentication, RDS-managed master password), CloudFront, a KMS key, the admin password secret, the IAM roles and the CodeBuild job.
+1. **CloudFormation** creates the VPC (two private subnets, no public subnets), a regional NAT gateway, Aurora (IAM authentication, RDS-managed master password), CloudFront, a KMS key, the admin password secret, the IAM roles and the CodeBuild job.
 2. **The deployment job** (`coder-ce-deploy.sh deploy`) checks every asset against the template's SHA-256s, then creates the EKS Auto Mode cluster, the namespaces, policies and node pools described below, the `coder_iam` database role, installs Coder, creates the first admin, configures Coder Agents, points CloudFront at Coder and checks it through CloudFront. Every step is idempotent.
    - On a stack create the job signals a wait condition; on a stack update it answers the deploy trigger's custom resource. A failed job fails the create or update.
    - The CodeBuild `PRE_BUILD` phase checks the assets and `BUILD` deploys, so a failed `PRE_BUILD` means an asset problem.
@@ -29,7 +29,8 @@ The four `coder-ce-*` files are published together to S3 as a versioned, SHA-256
 ## Network
 
 - **Ingress:** the Coder NLB is internal, in the two private subnets. CloudFront reaches it through a [CloudFront VPC origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) (`<cluster>-<region>`), and the NLB's security group allows only the `com.amazonaws.global.cloudfront.origin-facing` ranges.
-- **Nodes** are all in the private subnets and reach the internet through the stack's two NAT gateways. Their addresses are in the `NatGatewayPublicIps` output; allow-list them to recognise traffic from Coder and workspaces.
+- **Egress:** the VPC has only private subnets. Everything reaches the internet through one [regional NAT gateway](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateways-regional.html) in manual mode, with one Elastic IP per Availability Zone. The addresses are fixed for the life of the stack and listed in the `NatGatewayPublicIps` output; allow-list them to recognise traffic from Coder and workspaces.
+- **No public subnets:** nothing in the stack needs them, because ingress comes through CloudFront. To expose a service with an internet-facing load balancer, add public subnets to the VPC yourself.
 - **Client IPs:** coderd trusts `X-Forwarded-For` only from the VPC CIDR and uses the rightmost address outside it, so audit logs show the viewer's IP. Workspaces can't reach coderd directly (see [Workspace egress](#workspace-egress)), so they can't forge it.
 - **Availability Zones:** the first two zones, by name, that support both EKS and CloudFront VPC origins (zone IDs `use1-az3`, `usw1-az2`, `apne1-az3` and `cac1-az3` are skipped).
 - CloudFront creates the `AWSServiceRoleForCloudFrontVPCOrigin` service-linked role the first time an account uses VPC origins.
@@ -62,7 +63,7 @@ The deployment job turns on EKS Auto Mode [network policy enforcement](https://d
 
 | Destination | Allowed |
 | --- | --- |
-| Internet, AWS APIs, the CloudFront access URL (through the NAT gateways) | Yes |
+| Internet, AWS APIs, the CloudFront access URL (through the NAT gateway) | Yes |
 | DNS: CoreDNS at the Service CIDR's `.10` address, port 53 (Auto Mode runs it on each node) | Yes |
 | EKS Pod Identity, `169.254.170.23:80` | Yes |
 | The VPC CIDR: coderd's pod, the NLB, Aurora, nodes, other workspaces | No |
@@ -151,3 +152,4 @@ See [RELEASING.md](./RELEASING.md) for how releases are made. Each stack runs th
 | `1.0.0`–`1.0.5` | Initial releases | |
 | `1.0.6` | Workspace egress policy and `hostNetwork` rejection in `coder-ws`. `coder-workspaces` starts at `xlarge` for Nitro Sandboxes | Existing `large` workspace nodes are replaced, which restarts their workspaces (volumes are kept) |
 | `1.0.7` | The egress policy also blocks the Service range (`coder.coder.svc` was reachable) and all link-local addresses except Pod Identity, and allows DNS only to CoreDNS. The job checks that `coder-ws` can't reach coderd. New `NatGatewayPublicIps` output | Stack update; no restarts |
+| `1.0.8` | One regional NAT gateway (manual mode, one fixed Elastic IP per zone) replaces the two zonal NAT gateways, and the public subnets are removed | Outbound IP addresses change; take the new ones from `NatGatewayPublicIps` |
