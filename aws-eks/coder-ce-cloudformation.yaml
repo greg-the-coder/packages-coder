@@ -214,8 +214,8 @@ Mappings:
   # a published version is immutable, so changing an asset needs a new Version.
   Release:
     Assets:
-      Version: "1.0.7"
-      DeployScriptSha256: "8720932be3aa996b024d7af458817a3cf17809f34f471b6a034c5d05b5cf0da5"
+      Version: "1.0.8"
+      DeployScriptSha256: "1bda54582a496ee14620879efc11ca9abb955cce82e33117084d820c00768334"
       HelmValuesSha256: "93e56270a69ed4c951af4196e8f686ef0481906e7bb20c1cca8b96c950e434b9"
       StorageClassSha256: "e51b9dbe15cd09c080a3d44c9b93cc4c0728837ac7a053f8167782d0d5687a9f"
 
@@ -956,36 +956,6 @@ Resources:
         - apne1-az3
         - cac1-az3
 
-  PublicSubnet1:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref CoderVPC
-      AvailabilityZone: !GetAtt AvailabilityZones.Zone1
-      CidrBlock: 192.168.0.0/19
-      MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: !Sub '${EKSClusterName}-public-1'
-        - Key: kubernetes.io/role/elb
-          Value: '1'
-        - Key: coder:edition
-          Value: community
-
-  PublicSubnet2:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref CoderVPC
-      AvailabilityZone: !GetAtt AvailabilityZones.Zone2
-      CidrBlock: 192.168.32.0/19
-      MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: !Sub '${EKSClusterName}-public-2'
-        - Key: kubernetes.io/role/elb
-          Value: '1'
-        - Key: coder:edition
-          Value: community
-
   PrivateSubnet1:
     Type: AWS::EC2::Subnet
     Properties:
@@ -1014,7 +984,12 @@ Resources:
         - Key: coder:edition
           Value: community
 
-  NatGateway1EIP:
+  # One regional NAT gateway in manual mode: one Elastic IP per Availability
+  # Zone, so the outbound addresses are fixed for the life of the stack (the
+  # NatGatewayPublicIps output). It needs no public subnet: it reaches the
+  # internet through the VPC's internet gateway, using a route table AWS
+  # creates for it.
+  NatGatewayEIP1:
     Type: AWS::EC2::EIP
     DependsOn: InternetGatewayAttachment
     Properties:
@@ -1025,7 +1000,7 @@ Resources:
         - Key: coder:edition
           Value: community
 
-  NatGateway2EIP:
+  NatGatewayEIP2:
     Type: AWS::EC2::EIP
     DependsOn: InternetGatewayAttachment
     Properties:
@@ -1036,35 +1011,23 @@ Resources:
         - Key: coder:edition
           Value: community
 
-  NatGateway1:
+  NatGateway:
     Type: AWS::EC2::NatGateway
+    DependsOn: InternetGatewayAttachment
     Properties:
-      AllocationId: !GetAtt NatGateway1EIP.AllocationId
-      SubnetId: !Ref PublicSubnet1
-      Tags:
-        - Key: Name
-          Value: !Sub '${EKSClusterName}-nat-1'
-        - Key: coder:edition
-          Value: community
-
-  NatGateway2:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatGateway2EIP.AllocationId
-      SubnetId: !Ref PublicSubnet2
-      Tags:
-        - Key: Name
-          Value: !Sub '${EKSClusterName}-nat-2'
-        - Key: coder:edition
-          Value: community
-
-  PublicRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
+      AvailabilityMode: regional
+      ConnectivityType: public
       VpcId: !Ref CoderVPC
+      AvailabilityZoneAddresses:
+        - AvailabilityZone: !GetAtt AvailabilityZones.Zone1
+          AllocationIds:
+            - !GetAtt NatGatewayEIP1.AllocationId
+        - AvailabilityZone: !GetAtt AvailabilityZones.Zone2
+          AllocationIds:
+            - !GetAtt NatGatewayEIP2.AllocationId
       Tags:
         - Key: Name
-          Value: !Sub '${EKSClusterName}-public'
+          Value: !Sub '${EKSClusterName}-nat'
         - Key: coder:edition
           Value: community
 
@@ -1088,39 +1051,19 @@ Resources:
         - Key: coder:edition
           Value: community
 
-  PublicRoute:
-    Type: AWS::EC2::Route
-    DependsOn: InternetGatewayAttachment
-    Properties:
-      RouteTableId: !Ref PublicRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref InternetGateway
-
   PrivateRoute1:
     Type: AWS::EC2::Route
     Properties:
       RouteTableId: !Ref PrivateRouteTable1
       DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway1
+      NatGatewayId: !Ref NatGateway
 
   PrivateRoute2:
     Type: AWS::EC2::Route
     Properties:
       RouteTableId: !Ref PrivateRouteTable2
       DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway2
-
-  PublicSubnet1RouteTableAssociation:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      RouteTableId: !Ref PublicRouteTable
-      SubnetId: !Ref PublicSubnet1
-
-  PublicSubnet2RouteTableAssociation:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      RouteTableId: !Ref PublicRouteTable
-      SubnetId: !Ref PublicSubnet2
+      NatGatewayId: !Ref NatGateway
 
   PrivateSubnet1RouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -1567,11 +1510,8 @@ Resources:
     # Deleted first on stack deletion, so the teardown job removes the EKS
     # cluster and its load balancer before the networking below is deleted.
     DependsOn:
-      - PublicRoute
       - PrivateRoute1
       - PrivateRoute2
-      - PublicSubnet1RouteTableAssociation
-      - PublicSubnet2RouteTableAssociation
       - PrivateSubnet1RouteTableAssociation
       - PrivateSubnet2RouteTableAssociation
       - CoderAuroraInstance
@@ -1613,8 +1553,8 @@ Outputs:
     Value: !Sub 'https://${CoderCloudFrontDistribution.DomainName}'
 
   NatGatewayPublicIps:
-    Description: Public IP addresses of the two NAT gateways. Workspace and coderd traffic to the internet comes from these addresses.
-    Value: !Join [', ', [!Ref NatGateway1EIP, !Ref NatGateway2EIP]]
+    Description: Public IP addresses of the regional NAT gateway, one per Availability Zone and fixed for the life of the stack. Workspace and coderd traffic to the internet comes from these addresses.
+    Value: !Join [', ', [!Ref NatGatewayEIP1, !Ref NatGatewayEIP2]]
 
   CoderAdminUsername:
     Description: Username of the first Coder admin

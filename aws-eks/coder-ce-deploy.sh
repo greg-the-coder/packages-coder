@@ -261,9 +261,9 @@ check_assets_major_version() {
 # EKS Auto Mode's built-in "default" NodeClass, which the built-in system and
 # general-purpose pools and both Coder pools use, launches nodes in the
 # cluster's subnets. The cluster therefore gets only the private subnets:
-# nodes have no public IPs and reach the internet through the NAT gateways.
-# A cluster that also has the public subnets is moved here. The security
-# groups are passed unchanged.
+# nodes have no public IPs and reach the internet through the regional NAT
+# gateway. A cluster with any other subnets is moved to these two. The
+# security groups are passed unchanged.
 use_private_subnets_only() {
   local current want config update_id status i
   want="$(printf '%s\n' "$PRIVATE_SUBNET_1" "$PRIVATE_SUBNET_2" | sort | paste -sd, -)"
@@ -294,10 +294,10 @@ use_private_subnets_only() {
   return 1
 }
 
-# Logs a warning if the default NodeClass still selects a public subnet or a
-# node still has a public IP, for example a node launched before
-# use_private_subnets_only moved the cluster. Auto Mode replaces those nodes
-# when they expire (see apply_node_pools).
+# Logs a warning if the default NodeClass selects a subnet other than the
+# stack's private subnets or a node has a public IP, for example a node
+# launched before use_private_subnets_only moved the cluster. Auto Mode
+# replaces those nodes when they expire (see apply_node_pools).
 check_node_subnets() {
   local subnets subnet public_nodes
   subnets="$(kubectl get nodeclasses.eks.amazonaws.com default -o json 2> /dev/null |
